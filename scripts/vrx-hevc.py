@@ -1,0 +1,436 @@
+#!/usr/bin/env python3
+"""Watch an Ascent VRX Pro's original HEVC stream over USB UDP or SSH."""
+
+import argparse
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+import os
+from pathlib import Path
+import select
+import shlex
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+
+def hevc_units(source, diagnostics=False):
+    """Split Annex B, skipping the AR8030 headers between slices."""
+    data = bytearray()
+    start = b"\0\0\1"
+    keyed = False
+    last_picture = last_stamp = None
+    intervals = []
+    gaps = 0
+    while True:
+        chunk = source.read1(65536)
+        data.extend(chunk)
+        while True:
+            i = data.find(start)
+            if i < 0:
+                del data[:-2]
+                break
+            del data[:i]
+            if len(data) < 5:
+                break
+            # The fixed header can contain a false start code (e.g. the
+            # picture counter). Skip it and its extensions as a single unit.
+            if data[3] == 0x80:
+                if len(data) < 45:
+                    break
+                extra = data[34]
+                if extra <= 64 and sum(data[5:45]) % 256 == data[4]:
+                    if len(data) < 45 + extra:
+                        break
+                    if diagnostics:
+                        # The counter and capture time repeat on every slice.
+                        picture = int.from_bytes(data[15:17], "little")
+                        stamp = int.from_bytes(data[21:25], "little")
+                        if last_picture is not None and picture != last_picture:
+                            gaps += (picture - last_picture) % 65536 != 1
+                            intervals.append(((stamp - last_stamp) % 2**32) / 1000)
+                            if len(intervals) == 300:
+                                print(f"Camera {data[12]} fps: {gaps} counter gaps in 300 frames, "
+                                      f"capture interval p95 {sorted(intervals)[285]:.1f} ms, "
+                                      f"max {max(intervals):.1f} ms", file=sys.stderr)
+                                gaps = 0
+                                intervals.clear()
+                        last_picture, last_stamp = picture, stamp
+                    del data[:45 + extra]
+                    continue
+            end = data.find(start, 3)
+            if end < 0:
+                if chunk:
+                    if len(data) > 4 * 1024 * 1024:
+                        raise ValueError("No NAL boundary in 4 MiB of video")
+                    break
+                end = len(data)
+            nal = bytes(data[3:end]).rstrip(b"\0")
+            del data[:end]
+            if len(nal) < 2 or nal[0] & 0x80 or not nal[1] & 7:
+                continue
+            # Joining on a predicted picture would show corruption until
+            # the first random-access picture. Keep the parameter sets.
+            kind = nal[0] >> 1
+            if 16 <= kind <= 21 and len(nal) > 2 and nal[2] & 0x80:
+                keyed = True
+            if keyed or kind in (32, 33, 34):
+                yield b"\0\0\0\1" + nal
+        if not chunk:
+            return
+
+
+def qgc_command(fps, port=5600):
+    """Packetize the camera stream for QGroundControl's UDP H.265 source."""
+    if fps <= 0:
+        raise ValueError("Camera frame rate must be positive")
+    # Generate timestamps in the demuxer's time base. The RTP muxer
+    # converts these to its 90 kHz clock.
+    return ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
+            "-f", "hevc", "-framerate", str(fps), "-probesize", "32",
+            "-analyzeduration", "1", "-i", "pipe:0", "-map", "0:v:0", "-c:v", "copy",
+            "-bsf:v", f"setts=ts=N/({fps}*TB):duration=1/({fps}*TB)",
+            "-f", "rtp", "-payload_type", "96", "-rtpflags", "skip_rtcp",
+            "-flush_packets", "1", f"rtp://127.0.0.1:{port}?pkt_size=1200"]
+
+
+def frame_deadline(previous, arrived, period, delay):
+    """Follow the camera cadence, gently correcting clock drift and bursts."""
+    target = arrived + delay
+    if previous is None or arrived - previous > 4 * period:
+        return target
+    due = previous + period
+    # Avoid following each packet's jitter. Correct at most 2% per frame,
+    # unless catching up after a pause or a long burst.
+    shift = max(-period * .02, min(period * .02, (target - due) * .025))
+    return max(arrived, min(due + shift, target + period))
+
+
+def pace_rtp(sock, stop, fps, delay, destination):
+    """Group the muxer's packets by picture and pace them on localhost."""
+    ready = deque()
+    packets = []
+    stamp = previous = None
+    last_in = last_out = None
+    incoming, outgoing, waits = [], [], []
+    period = 1 / fps
+    while not stop.is_set():
+        now = time.monotonic()
+        if ready and ready[0][0] <= now:
+            _, arrival, group = ready.popleft()
+            for packet in group:
+                sock.sendto(packet, destination)
+            sent = time.monotonic()
+            if last_out is not None:
+                incoming.append(1000 * (arrival - last_in))
+                outgoing.append(1000 * (sent - last_out))
+                waits.append(1000 * (now - arrival))
+            last_in, last_out = arrival, sent
+            if len(waits) >= fps * 5:
+                p95 = int(.95 * len(waits))
+                print(f"RTP {1000 * len(outgoing) / sum(outgoing):.1f} fps, "
+                      f"interval p95: {sorted(incoming)[p95]:.1f} ms in, "
+                      f"{sorted(outgoing)[p95]:.1f} ms out; "
+                      f"max out {max(outgoing):.1f} ms, mean wait {sum(waits)/len(waits):.1f} ms",
+                      file=sys.stderr)
+                incoming.clear()
+                outgoing.clear()
+                waits.clear()
+            continue
+        # macOS coalesces long waits by several ms. Limit the final wait
+        # without spinning when the input is idle.
+        timeout = .1
+        if ready:
+            remaining = ready[0][0] - now
+            timeout = remaining / 2 if remaining > .002 else min(.001, remaining)
+        if not select.select([sock], [], [], timeout)[0]:
+            continue
+        packet = sock.recv(2048)
+        if len(packet) < 12 or packet[1] & 127 != 96:
+            continue
+        if packet[4:8] != stamp:
+            packets = []
+            stamp = packet[4:8]
+        packets.append(packet)
+        if packet[1] & 128:  # RTP marker ends a picture, including all its slices.
+            arrived = time.monotonic()
+            previous = frame_deadline(previous, arrived, period, delay)
+            ready.append((previous, arrived, packets))
+            packets = []
+
+
+def forward_qgc(args):
+    print("QGroundControl: RTP/H.265 to 127.0.0.1:5600 (Ctrl+C to stop)", file=sys.stderr)
+    if args.buffer_ms == 0:
+        return run_viewer(args.host, qgc_command(args.fps))
+    if not 0 < args.buffer_ms <= 200:
+        raise ValueError("--buffer-ms must be between 0 and 200")
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock, ThreadPoolExecutor(1) as pool:
+        sock.bind(("127.0.0.1", 0))
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 512 * 1024)
+        command = qgc_command(args.fps, sock.getsockname()[1])
+        stop = threading.Event()
+        worker = pool.submit(pace_rtp, sock, stop, args.fps, args.buffer_ms / 1000,
+                             ("127.0.0.1", 5600))
+        try:
+            return run_viewer(args.host, command, worker)
+        finally:
+            stop.set()
+            worker.result()
+
+
+def buffered_commands(fps):
+    """Keep the HEVC bitstream, carrying picture timestamps in a local TS pipe."""
+    if fps <= 0:
+        raise ValueError("Camera frame rate must be positive")
+    mux = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
+           "-f", "hevc", "-framerate", str(fps), "-probesize", "32",
+           "-analyzeduration", "1", "-i", "pipe:0", "-map", "0:v:0", "-c:v", "copy",
+           "-bsf:v", f"setts=ts=N/({fps}*TB):duration=1/({fps}*TB)",
+           "-flush_packets", "0", "-f", "mpegts", "pipe:1"]
+    player = ["ffplay", "-hide_banner", "-nostats", "-autoexit", "-sync", "video",
+              "-noframedrop", "-window_title", "fpvOS | Buffered HEVC",
+              "-f", "mpegts", "-analyzeduration", "150000", "-i", "pipe:0"]
+    return mux, player
+
+
+def udp_script():
+    capture = Path(__file__).with_suffix(".sh").read_bytes()
+    sender = Path(__file__).with_name("vrx-udp.sh").read_bytes()
+    return b"capture() (\n" + capture + b"\n)\n" + sender
+
+
+def receive_hevc(packet, partial):
+    """Convert FFmpeg's RTP HEVC payloads (no DONL) back to Annex B."""
+    prefix = b"\0\0\0\1"
+    if len(packet) < 14 or packet[0] != 128 or packet[1] & 127 != 96:
+        partial.clear()
+        return b""
+    payload = packet[12:]
+    kind = (payload[0] >> 1) & 63
+    if kind == 49 and len(payload) > 3:  # fragmentation unit
+        header = payload[2]
+        if header & 128:
+            partial.clear()
+            partial.extend([(payload[0] & 129) | ((header & 63) << 1), payload[1]])
+        if partial:
+            partial.extend(payload[3:])
+            if len(partial) > 4 * 1024 * 1024:
+                partial.clear()
+            elif header & 64:
+                nal = prefix + partial
+                partial.clear()
+                return nal
+        return b""
+    partial.clear()
+    if kind == 48:  # aggregation packet
+        data = bytearray()
+        pos = 2
+        while pos < len(payload):
+            size = int.from_bytes(payload[pos:pos+2], "big")
+            pos += 2
+            if size < 2 or pos + size > len(payload):
+                return b""
+            data.extend(prefix + payload[pos:pos+size])
+            pos += size
+        return bytes(data)
+    return prefix + payload if kind < 48 else b""
+
+
+def direct_udp(args, viewer=None):
+    if not 1 <= args.fps <= 240:
+        raise ValueError("Expected 1 to 240 fps")
+    with tempfile.TemporaryDirectory(prefix="vrx-udp-") as tmp:
+        binary = Path(tmp) / "strip"
+        subprocess.run(["go", "build", "-trimpath", "-ldflags=-s -w", "-o", str(binary),
+                        str(Path(__file__).with_name("vrx-strip.go"))], check=True,
+                       env=dict(os.environ, GOOS="linux", GOARCH="arm64", CGO_ENABLED="0",
+                                GOTOOLCHAIN="local"))
+        helper = binary.read_bytes()
+    # Bind only the USB address. QGC owns its own socket on 5600.
+    port = 5601 if viewer else 5600
+    vrx = socket.gethostbyname(args.host.split("@")[-1])
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        if viewer:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route:
+                route.connect((vrx, port))
+                local = route.getsockname()[0]
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 512 * 1024)
+            sock.bind((local, port))
+            sock.settimeout(.25)
+        remote = shlex.join(["sh", "-c", udp_script().decode(), "vrx-udp",
+                             str(args.fps), str(port), str(len(helper))])
+        ssh = ["ssh", "-T", "-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=10",
+               "-o", "ServerAliveCountMax=3", "--", args.host, remote]
+        with subprocess.Popen(ssh, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) as control:
+            player = None
+            try:
+                control.stdin.write(helper)
+                control.stdin.flush()
+                if viewer:
+                    player = subprocess.Popen(viewer, stdin=subprocess.PIPE)
+                partial = bytearray()
+                previous = None
+                frames = gaps = 0
+                start = heartbeat = last = time.monotonic()
+                while control.poll() is None:
+                    now = time.monotonic()
+                    if now - heartbeat > 1:
+                        control.stdin.write(b"\n")
+                        control.stdin.flush()
+                        heartbeat = now
+                    if not player:
+                        time.sleep(.25)
+                        continue
+                    if player.poll() is not None:
+                        return player.returncode
+                    try:
+                        packet, peer = sock.recvfrom(2048)
+                    except socket.timeout:
+                        if time.monotonic() - last > 25:
+                            sys.exit("No UDP video received. Check the air link and USB network.")
+                        continue
+                    if peer[0] != vrx or len(packet) < 14 or packet[0] != 128 or packet[1] & 127 != 96:
+                        continue
+                    last = time.monotonic()
+                    seq = int.from_bytes(packet[2:4], "big")
+                    if previous is None:
+                        print(f"Receiving RTP from {vrx}:{peer[1]} on {local}:{port}", file=sys.stderr)
+                        start = last
+                    elif (seq - previous) % 65536 != 1:
+                        partial.clear()
+                        gaps += 1
+                    previous = seq
+                    data = receive_hevc(packet, partial)
+                    if data:
+                        player.stdin.write(data)
+                        player.stdin.flush()
+                    if packet[1] & 128:
+                        frames += 1
+                    if last - start >= 5:
+                        print(f"UDP {frames/(last-start):.1f} fps, {gaps} sequence gaps", file=sys.stderr)
+                        frames = gaps = 0
+                        start = last
+                sys.exit("VRX UDP sender stopped")
+            except BrokenPipeError:
+                if player and player.poll() is not None:
+                    return player.returncode
+                sys.exit("VRX UDP session ended")
+            finally:
+                try:
+                    control.stdin.close()
+                except BrokenPipeError:
+                    pass
+                if player:
+                    try:
+                        player.stdin.close()
+                    except BrokenPipeError:
+                        pass
+                    try:
+                        player.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        player.kill()
+                        player.wait()
+                try:
+                    control.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    control.terminate()
+
+
+def stream_vrx(args):
+    if args.udp and args.qgc:
+        return direct_udp(args)
+    if args.udp and not (args.live or args.check):
+        sys.exit("Use --udp with --live, --check or --qgc")
+    if args.buffered:
+        mux, player = buffered_commands(args.fps)
+        with subprocess.Popen(player, stdin=subprocess.PIPE) as window:
+            try:
+                status = run_viewer(args.host, mux, output=window.stdin)
+                return window.returncode if window.poll() is not None else status
+            finally:
+                window.stdin.close()
+                if window.poll() is None:
+                    window.terminate()
+
+    if args.live:
+        with tempfile.TemporaryDirectory(prefix="vrx-live-") as tmp:
+            viewer = str(Path(tmp) / "vrx-live")
+            flags = subprocess.check_output(
+                ["pkg-config", "--cflags", "--libs", "sdl2", "libavcodec", "libavutil"],
+                text=True)
+            subprocess.run(["cc", "-O2", str(Path(__file__).with_name("vrx-live.c")),
+                            "-o", viewer, *shlex.split(flags)], check=True)
+            if args.udp:
+                return direct_udp(args, [viewer])
+            return run_viewer(args.host, [viewer])
+
+    player = "ffmpeg" if args.check or args.qgc else "ffplay"
+    if not shutil.which(player):
+        sys.exit(f"{player} is required. On macOS: brew install ffmpeg")
+    if args.qgc:
+        return forward_qgc(args)
+    video = [player, "-hide_banner", "-f", "hevc", "-framerate", str(args.fps),
+             "-probesize", "32", "-analyzeduration", "1", "-flags", "low_delay",
+             "-threads", "1"]
+    if args.check:
+        video += ["-xerror", "-i", "pipe:0", "-frames:v", "360", "-f", "null", "-"]
+    else:
+        video += ["-loglevel", "warning", "-framedrop", "-sync", "ext", "-autoexit",
+                  "-window_title", "fpvOS | USB HEVC", "-i", "pipe:0"]
+
+    if args.udp:
+        return direct_udp(args, video)
+    return run_viewer(args.host, video)
+
+
+def run_viewer(host, video, worker=None, output=None):
+    script = Path(__file__).with_suffix(".sh").read_bytes()
+    # Use a fresh SSH connection so closing it also stops the remote reader.
+    ssh = ["ssh", "-T", "-o", "ControlPath=none", "-o", "ConnectTimeout=5",
+           "-o", "ServerAliveInterval=3", "-o", "ServerAliveCountMax=2",
+           "--", host, "sh -s"]
+    with subprocess.Popen(ssh, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as rx:
+        try:
+            rx.stdin.write(script)
+            rx.stdin.close()
+            with subprocess.Popen(video, stdin=subprocess.PIPE, stdout=output, bufsize=0) as process:
+                try:
+                    for unit in hevc_units(rx.stdout, diagnostics=worker is not None):
+                        if worker is not None and worker.done():
+                            worker.result()
+                        pending = memoryview(unit)
+                        while pending:
+                            pending = pending[os.write(process.stdin.fileno(), pending):]
+                    sys.exit("VRX video stream ended")
+                except BrokenPipeError:
+                    return process.wait()
+                finally:
+                    if process.poll() is None:
+                        process.terminate()
+        finally:
+            if rx.poll() is None:
+                rx.terminate()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--host", default="root@192.168.3.1", help="SSH destination")
+    parser.add_argument("--udp", action="store_true", help="send RTP directly from VRX to --live/--check (5601) or --qgc (5600)")
+    parser.add_argument("--fps", type=int, default=60, help="camera frame rate (default 60)")
+    parser.add_argument("--buffer-ms", type=int, default=25,
+                        help="QGroundControl pacing delay in ms (default 25, 0 disables)")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true", help="decode 360 frames without a window")
+    mode.add_argument("--live", action="store_true", help="render immediately using SDL2 and libavcodec")
+    mode.add_argument("--buffered", action="store_true", help="play timed HEVC with FFmpeg packet flushing disabled")
+    mode.add_argument("--qgc", action="store_true", help="forward RTP/H.265 to QGroundControl on localhost UDP 5600")
+    try:
+        sys.exit(stream_vrx(parser.parse_args()))
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        sys.exit(str(exc))

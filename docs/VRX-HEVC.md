@@ -1,0 +1,157 @@
+# Watch the Ascent VRX Pro over USB
+
+- [H.265 串流架構、實測與原生 RTP 轉送提案（繁體中文）](VRX-HEVC-ARCHITECTURE.zh-TW.md)
+- [VRX Pro 重刷 fpvOS 後的操作清單（繁體中文）](VRX-POST-FLASH.zh-TW.md)
+
+For bench viewing, the Mac can decode the camera's H.265 stream directly.
+This skips the receiver's screen encoder and web player. The receiver's HUD
+and menus are absent. The SSH connection can still stall, so keep the primary
+display available. Tested with fpvOS 2026.11.beta1, kestrel-gnd 73df1622 and
+a 1280×720 camera at 60 and 100 fps.
+
+## Direct UDP from the VRX
+
+The Mac needs Python 3, OpenSSH and Go. For the SDL2 window, also install
+the Xcode Command Line Tools, pkg-config, SDL2 and FFmpeg development
+libraries. With Homebrew, run `brew install go pkg-config sdl2 ffmpeg`.
+For the 720p100 camera setting, use one of these commands at a time.
+
+```sh
+# Live SDL2 window on UDP 5601
+python3 scripts/vrx-hevc.py --udp --live --fps 100
+
+# QGroundControl on UDP 5600
+python3 scripts/vrx-hevc.py --udp --qgc --fps 100
+
+# Decode 360 frames on UDP 5601 without displaying them
+python3 scripts/vrx-hevc.py --udp --check --fps 100
+```
+
+Match `--fps` to the actual source rate (100 for Ascent 720p100, even though
+its stored mode code is 120). The default is 60. For QGroundControl, select
+**UDP h.265 Video Stream** on **0.0.0.0:5600**.
+
+At startup the Mac cross-compiles `scripts/vrx-strip.go` for ARM64 Linux
+and transfers it over SSH to a private temporary directory on the VRX.
+It strips AR8030 metadata before FFmpeg parses the stream. This avoids
+mistaking bytes inside a camera header for an HEVC start code.
+The VRX runs its own FFmpeg to packetize the captured HEVC as RTP payload
+type 96. It sends directly over USB to the Mac address from the SSH session
+(normally 192.168.3.200). The video is unencrypted and skips the Mac's
+FFmpeg muxer and pacing buffer. After startup SSH stays open for control
+only. Keep the terminal open. Press **Q** in SDL2 or **Ctrl+C** in the
+terminal to stop. The sender removes its helper on normal exit. No startup
+scripts or firmware changes are installed.
+
+This uses the same rotating capture files described below, so it still needs
+the VRX's diagnostic capture feature and free tmpfs space. The VRX's FFmpeg
+must include the HEVC demuxer, setts and RTP/UDP output.
+If prompted, allow local network access for the receiver. In live mode,
+the terminal reports the sender address, incoming frame rate and RTP
+sequence gaps. Gaps indicate missing or reordered datagrams. The separate
+SDL2 rates measure decoding and presentation on the Mac.
+
+## Playback over SSH
+
+Connect the VRX over USB, power the camera and wait for the link. For minimum
+buffering on macOS, use Python 3, OpenSSH, a C compiler and pkg-config with
+SDL2 and FFmpeg development libraries. With Xcode Command Line Tools installed,
+Homebrew can provide the other dependencies (`brew install pkg-config sdl2 ffmpeg`).
+Run this from the fpvOS checkout.
+
+```sh
+python3 scripts/vrx-hevc.py --live
+```
+
+Enter the VRX password at the SSH prompt. Press **Q** in the video window to
+stop. The default SSH destination is `root@192.168.3.1`. Use `--host` for
+another SSH destination.
+
+The live viewer builds in a temporary directory and displays the most recent
+decoded frame without a playback clock. During bursts it skips presenting older
+frames while still decoding them for reference. It supports 8-bit 4:2:0 HEVC.
+Every five seconds it reports decoding and presentation rates and the time
+spent parsing, decoding and submitting frames on the Mac. This excludes camera
+and network delay, waiting for input and physical display refresh.
+
+For compatibility, omit `--live` to use FFplay without a C compiler or SDL2
+development files. FFplay can add noticeable latency. For FFplay and the
+decoder check, set `--fps` to match the camera (default 60) because the raw
+stream lacks container timestamps.
+
+To compare smoothness with more buffering, run
+`python3 scripts/vrx-hevc.py --buffered`. FFmpeg copies the original HEVC
+into a local MPEG-TS pipe with timestamps based on `--fps` (default 60).
+It uses `-flush_packets 0` so it can batch writes. FFplay follows the video
+clock with frame dropping disabled. This can add delay if playback falls
+behind. The USB SSH connection remains the same. Press **Q** to close.
+
+If the HDMI connector is disconnected the script forces it on for this boot,
+so kestrel-gnd can start without a monitor. It leaves that setting on for the
+web viewer. A reboot restores automatic connector detection. No YAML or
+firmware changes are needed.
+
+## QGroundControl with the SSH video transport
+
+Select **UDP h.265 Video Stream** with the UDP address **0.0.0.0:5600** in
+QGroundControl. Stop any other VRX viewer first. With FFmpeg installed, run
+
+```sh
+python3 scripts/vrx-hevc.py --qgc
+```
+
+Enter the SSH password and leave the command running. Press **Ctrl+C** to stop.
+The Mac forwards the original HEVC stream as RTP payload type 96 to
+`127.0.0.1:5600` without decoding or encoding. The VRX-to-Mac link still uses
+SSH over USB. Set `--fps` to match the camera (default 60) for correct RTP
+timestamps. No SDP file is required. This mode does not forward telemetry.
+
+On the VRX, the shell helper sends the captured bytes to SSH's standard
+output. They cross the USB network in the SSH connection (TCP port 22).
+On the Mac, Python removes the radio headers and FFmpeg packetizes HEVC as
+RTP. Both the pacing socket and the final UDP destination are on loopback.
+
+By default the forwarder buffers about 25 ms to smooth irregular frame
+arrivals. Change the target with `--buffer-ms` (0–200). To bypass the pacing
+socket and send straight from FFmpeg to QGroundControl, use
+`python3 scripts/vrx-hevc.py --qgc --buffer-ms 0`. This still uses SSH.
+
+With pacing enabled, the camera diagnostics report frame counter gaps and
+capture intervals from the radio headers. The RTP diagnostics compare the
+intervals between complete pictures at the pacer's input and output. The
+95th percentile shows how long the slower intervals are. Mean wait is the
+extra time spent in the pacer. These measurements do not cover decoding or
+display inside QGroundControl.
+
+## Check decoding
+
+```sh
+python3 scripts/vrx-hevc.py --check
+```
+
+This uses FFmpeg to decode 360 frames without a window or a saved video.
+At 60 fps it should take about six seconds after the first keyframe. This
+checks throughput. To measure end-to-end delay, film a running millisecond
+clock and its Mac preview together and compare the two readings.
+
+## How capture works
+
+The receiver helper uses kestrel-gnd's `/tmp/vdump.req` diagnostic feature.
+It reads growing tmpfs files every few milliseconds, requests a new file
+every two to three seconds and drains the old one before switching. Each
+request expires after six seconds of receiver clock time, checked as video
+arrives, with a firmware cap of about 64 MiB per file. The reader requires
+at least 70,000 KiB free in /tmp before each request. A slow Mac cannot
+block the receiver on a pipe. The Mac removes AR8030 metadata, keeps the
+HEVC parameter sets and waits for a random-access picture before playback.
+
+- Use one viewer at a time. Avoid running another video dump concurrently.
+  The script refuses to overwrite existing capture files. If a previous
+  session ended abruptly, check for an active capture before clearing stale
+  files or rebooting the receiver.
+- If there is no video, check that the Air Unit is linked and sending normal
+  whole pictures with periodic keyframes. Independent strip streams are
+  unsupported. Check the receiver log in `/tmp/kestrel-gnd.log`.
+- A short probe can produce a frame-rate estimation warning. The supplied
+  camera rate is used. If the camera changes mode or the link drops,
+  close the player and reconnect.
