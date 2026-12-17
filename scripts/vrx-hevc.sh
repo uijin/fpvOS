@@ -28,6 +28,27 @@ trap 'exit 1' HUP INT TERM PIPE
 # Use regular tmpfs files. A FIFO can stall kestrel's video thread if the
 # player pauses. A request closes the previous file before opening the next.
 # Keep reading the old inode through fd 3 until its successor has data.
+#
+# cat and usleep take about 10 ms a round here, so data is seen up to that
+# long after kestrel wrote it. vrx-rtp can pass itself as VRX_FOLLOW to read
+# the open file every millisecond instead (-fine-poll, follow.go).
+no_video() {
+    if ! pidof kestrel-gnd >/dev/null; then
+        echo 'No video: kestrel-gnd stopped during capture.' >&2
+    elif [ -e vdump.req ]; then
+        echo 'No video: kestrel-gnd did not consume /tmp/vdump.req.' >&2
+    else
+        echo 'No video: request consumed, but /tmp/vdump.bin is missing or empty.' >&2
+    fi
+    echo "HDMI: $(cat "$hdmi"); kestrel-gnd pid: $(pidof kestrel-gnd || true)" >&2
+    for log in /tmp/kestrel-gnd.log /var/log/kestrel-gnd.log; do
+        if [ -r "$log" ]; then
+            tail -n 120 "$log" | grep -Ei 'pictures out in|ar8030:|hdmi|vdump|video silent|video dump' | tail -n 8 >&2
+            break
+        fi
+    done
+    exit 1
+}
 echo 'Waiting for video from the Air Unit...' >&2
 first=yes
 while :; do
@@ -38,6 +59,13 @@ while :; do
     mv vrx-hevc.lock/request vdump.req
     tries=0
     limit=2000
+    if [ "$first" = no ] && [ -n "${VRX_FOLLOW:-}" ]; then
+        # Keep following the old file until its successor has data.
+        status=0
+        "$VRX_FOLLOW" follow rotated 10000 <&3 || status=$?
+        [ "$status" -ne 3 ] || no_video
+        [ "$status" -eq 0 ] || exit 1
+    fi
     while [ ! -s vdump.bin ] || [ -e vdump.req ]; do
         if [ "$first" = no ]; then cat <&3; fi
         tries=$((tries + 1))
@@ -47,21 +75,7 @@ while :; do
             echo 'Capture request still pending. Waiting for the receiver to resume video...' >&2
             limit=4000
         elif [ "$tries" -ge "$limit" ]; then
-            if ! pidof kestrel-gnd >/dev/null; then
-                echo 'No video: kestrel-gnd stopped during capture.' >&2
-            elif [ -e vdump.req ]; then
-                echo 'No video: kestrel-gnd did not consume /tmp/vdump.req.' >&2
-            else
-                echo 'No video: request consumed, but /tmp/vdump.bin is missing or empty.' >&2
-            fi
-            echo "HDMI: $(cat "$hdmi"); kestrel-gnd pid: $(pidof kestrel-gnd || true)" >&2
-            for log in /tmp/kestrel-gnd.log /var/log/kestrel-gnd.log; do
-                if [ -r "$log" ]; then
-                    tail -n 120 "$log" | grep -Ei 'pictures out in|ar8030:|hdmi|vdump|video silent|video dump' | tail -n 8 >&2
-                    break
-                fi
-            done
-            exit 1
+            no_video
         fi
         usleep 5000
     done
@@ -76,6 +90,18 @@ while :; do
     # The writer continues on the open inode. Closing fd 3 on rotation
     # releases it without truncating any bytes the reader has yet to see.
     rm vdump.bin
+    if [ -n "${VRX_FOLLOW:-}" ]; then
+        # Three seconds, status 3. Sooner, status 0, only if a dump file has
+        # appeared with no request pending: after a radio reconnect kestrel
+        # reopens its dump by name, a new file now that the name is removed.
+        while status=0; "$VRX_FOLLOW" follow rotated 3000 <&3 || status=$?; [ "$status" -eq 0 ]; do
+            cat <&3
+            exec 3<vdump.bin
+            rm vdump.bin
+        done
+        [ "$status" -eq 3 ] || exit 1
+        continue
+    fi
     read -r uptime rest < /proc/uptime
     until_s=$((${uptime%.*} + 3))
     while :; do
