@@ -75,8 +75,29 @@ func stripHeaders(input io.Reader, output io.Writer) error {
 	}
 }
 
+// For the UDP shell only, signal that the filter has actual Annex B output.
+// The shell consumes this line before handing the same pipe to FFmpeg.
+type readyWriter struct {
+	dst   io.Writer
+	ready bool
+}
+
+func (w *readyWriter) Write(p []byte) (int, error) {
+	if !w.ready {
+		if _, err := io.WriteString(w.dst, "HEVC\n"); err != nil {
+			return 0, err
+		}
+		w.ready = true
+	}
+	return w.dst.Write(p)
+}
+
 func main() {
-	if err := stripHeaders(os.Stdin, os.Stdout); err != nil {
+	var output io.Writer = os.Stdout
+	if len(os.Args) == 2 && os.Args[1] == "--ready" {
+		output = &readyWriter{dst: os.Stdout}
+	}
+	if err := stripHeaders(os.Stdin, output); err != nil {
 		os.Stderr.WriteString(err.Error() + "\n")
 		os.Exit(1)
 	}

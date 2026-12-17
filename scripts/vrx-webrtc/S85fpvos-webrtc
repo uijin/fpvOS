@@ -1,0 +1,39 @@
+#!/bin/sh
+set -eu
+dir=/opt/fpvos-webrtc
+pidfile=/var/run/fpvos-webrtc.pid
+log=/tmp/fpvos-webrtc.log
+
+viewer_running() {
+    pid=$(cat "$pidfile" 2>/dev/null) || return 1
+    case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$(readlink "/proc/$pid/exe")" = "$dir/viewer" ]
+}
+
+case "${1:-}" in
+    start)
+        if viewer_running; then exit 0; fi
+        umask 077
+        cd "$dir"
+        ./viewer </dev/null >"$log" 2>&1 &
+        echo $! > "$pidfile"
+        ;;
+    stop)
+        if viewer_running; then
+            kill -TERM "$pid"
+            i=0
+            while viewer_running; do
+                i=$((i+1))
+                [ "$i" -lt 10 ] || { echo 'Viewer did not stop' >&2; exit 1; }
+                sleep 1
+            done
+        fi
+        rm -f "$pidfile"
+        ;;
+    status)
+        viewer_running || { echo 'WebRTC stopped'; exit 1; }
+        echo "WebRTC running (pid $pid)"
+        ;;
+    restart) "$0" stop; "$0" start ;;
+    *) echo "Usage: $0 start|stop|status|restart" >&2; exit 2 ;;
+esac

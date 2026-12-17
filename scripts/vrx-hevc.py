@@ -4,12 +4,14 @@
 import argparse
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import os
 from pathlib import Path
 import select
 import shlex
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -240,32 +242,170 @@ def receive_hevc(packet, partial):
     return prefix + payload if kind < 48 else b""
 
 
+RTP_DIR = Path(__file__).resolve().with_name("vrx-rtp")
+
+
+def build_sender(binary, native, host=False):
+    env = dict(os.environ, CGO_ENABLED="0", GOTOOLCHAIN="local", GOWORK="off", GOPROXY="off")
+    if not host:
+        env.update(GOOS="linux", GOARCH="arm64")
+    source = "." if native else str(RTP_DIR.parent / "vrx-strip.go")
+    subprocess.run(["go", "build", "-trimpath", "-ldflags=-s -w", "-o", str(binary), source],
+                   cwd=RTP_DIR if native else None, check=True, env=env)
+
+
+def sender_command(args, port, size):
+    if not args.sender and not args.probe:
+        return shlex.join(["sh", "-c", udp_script().decode(), "vrx-udp",
+                           str(args.fps), str(port), str(size)])
+    cmd = ["sh", "-c", (RTP_DIR / "launch.sh").read_text(), "vrx-rtp",
+           str(size), str(0 if args.probe else port), "-mode", args.sender or "probe",
+           "-fps", str(args.fps), "-capture", Path(__file__).with_suffix(".sh").read_text()]
+    if args.sender == "paced":
+        cmd.extend(["-buffer-ms", str(args.buffer_ms)])
+    if args.probe:
+        cmd.extend(["-seconds", str(args.seconds or 10)])
+        if args.record:
+            cmd.append("-record")
+    return shlex.join(cmd)
+
+
+def replay_pictures(source, decoder):
+    """Only submit complete RTP access units during offline validation."""
+    partial = bytearray()
+    picture = bytearray()
+    stamp = None
+    frames = incomplete = 0
+    while size := source.read(2):
+        n = int.from_bytes(size, "big")
+        packet = source.read(n)
+        if (len(size) != 2 or not 14 <= n <= 1200 or len(packet) != n
+                or packet[0] != 128 or packet[1] & 127 != 96):
+            raise ValueError("Invalid replay datagram")
+        if stamp is not None and packet[4:8] != stamp:
+            # A sender may already have forwarded some slices before a loss.
+            incomplete += 1
+            partial.clear()
+            picture.clear()
+        stamp = packet[4:8]
+        picture.extend(receive_hevc(packet, partial))
+        if len(picture) > 8 * 1024 * 1024:
+            raise ValueError("Oversized replay picture")
+        if packet[1] & 128:
+            if partial or not picture:
+                raise ValueError("Incomplete RTP payload at end of picture")
+            decoder.write(picture)
+            picture.clear()
+            stamp = None
+            frames += 1
+    if stamp is not None:
+        print("Ignored unmarked slice data at end of recording", file=sys.stderr)
+    return frames, incomplete
+
+
+def check_replay(cmd):
+    # FFmpeg can report missing references yet exit 0 even with -xerror.
+    # Count output frames independently, without fps duplication or dropping.
+    decoder = ["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-xerror",
+               "-abort_on", "empty_output", "-f", "hevc", "-i", "pipe:0",
+               "-nostats", "-progress", "pipe:1", "-fps_mode", "passthrough", "-f", "null", "-"]
+    with tempfile.TemporaryFile() as progress, tempfile.TemporaryFile() as errors:
+        with subprocess.Popen(decoder, stdin=subprocess.PIPE, stdout=progress, stderr=errors) as ff:
+            with subprocess.Popen(cmd, stdout=subprocess.PIPE) as sender:
+                try:
+                    frames, incomplete = replay_pictures(sender.stdout, ff.stdin)
+                except BrokenPipeError:
+                    frames, incomplete = 0, 0
+        progress.seek(0)
+        decoded = 0
+        for line in progress:
+            if line.startswith(b"frame="):
+                decoded = int(line.partition(b"=")[2])
+        errors.seek(0)
+        message = errors.read(2048).decode(errors="replace").strip()
+    summary = f"{decoded} decoded, {frames} RTP markers, {incomplete} incomplete before next timestamp"
+    if sender.returncode or ff.returncode or message or not frames or decoded != frames or incomplete:
+        if message:
+            print(message, file=sys.stderr)
+        raise ValueError(f"RTP decode check failed ({summary})")
+    print(f"RTP decode check passed ({summary})", file=sys.stderr)
+    return 0
+
+
+def replay_capture(args):
+    """Replay recorded, fixed-rate or bounded whole-picture timing."""
+    with tempfile.TemporaryDirectory(prefix="vrx-replay-") as tmp:
+        binary = Path(tmp) / "rtp"
+        build_sender(binary, True, host=True)
+        cmd = [str(binary), "-replay", str(args.replay), "-fps", str(args.fps),
+               "-mode", args.sender or "probe"]
+        if args.sender == "paced":
+            cmd.extend(["-buffer-ms", str(args.buffer_ms)])
+        if args.qgc:
+            cmd.extend(["-dest", "127.0.0.1:5600"])
+        if not args.check:
+            return subprocess.run(cmd).returncode
+        return check_replay(cmd)
+
+
+def recording_summary(output):
+    """Validate the saved FPVRAW1 boundaries without loading the video into RAM."""
+    size = output.seek(0, os.SEEK_END)
+    output.seek(0)
+    if output.read(8) != b"FPVRAW1\n":
+        raise ValueError("Invalid probe output")
+    last = 0
+    while True:
+        header = output.read(12)
+        if len(header) != 12:
+            raise ValueError("Incomplete probe output")
+        at, length = struct.unpack(">QI", header)
+        if not last <= at <= 300_000_000 or length > 65536:
+            raise ValueError("Invalid probe record")
+        if length == 0:
+            if output.tell() != size or size == 20:
+                raise ValueError("Invalid probe ending")
+            return last / 1_000_000, size
+        output.seek(length, os.SEEK_CUR)
+        last = at
+
+
 def direct_udp(args, viewer=None):
     if not 1 <= args.fps <= 240:
         raise ValueError("Expected 1 to 240 fps")
+    if args.sender == "paced":
+        print(f"Building VRX sender on Mac (ARM64, {args.fps} fps, {args.buffer_ms} ms limit)...",
+              file=sys.stderr, flush=True)
     with tempfile.TemporaryDirectory(prefix="vrx-udp-") as tmp:
         binary = Path(tmp) / "strip"
-        subprocess.run(["go", "build", "-trimpath", "-ldflags=-s -w", "-o", str(binary),
-                        str(Path(__file__).with_name("vrx-strip.go"))], check=True,
-                       env=dict(os.environ, GOOS="linux", GOARCH="arm64", CGO_ENABLED="0",
-                                GOTOOLCHAIN="local"))
+        build_sender(binary, args.sender or args.probe)
         helper = binary.read_bytes()
     # Bind only the USB address. QGC owns its own socket on 5600.
     port = 5601 if viewer else 5600
-    vrx = socket.gethostbyname(args.host.split("@")[-1])
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+    with ExitStack() as stack:
         if viewer:
+            vrx = socket.gethostbyname(args.host.split("@")[-1])
+            sock = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route:
                 route.connect((vrx, port))
                 local = route.getsockname()[0]
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 512 * 1024)
             sock.bind((local, port))
             sock.settimeout(.25)
-        remote = shlex.join(["sh", "-c", udp_script().decode(), "vrx-udp",
-                             str(args.fps), str(port), str(len(helper))])
+        remote = sender_command(args, port, len(helper))
         ssh = ["ssh", "-T", "-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=10",
                "-o", "ServerAliveCountMax=3", "--", args.host, remote]
-        with subprocess.Popen(ssh, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) as control:
+        output = subprocess.DEVNULL
+        if args.record:
+            if args.record.exists() or args.record.is_symlink():
+                raise ValueError(f"Recording already exists: {args.record}")
+            # Publish only after the transfer succeeds. A failed SSH session
+            # must not leave an empty file that blocks retrying the command.
+            output = stack.enter_context(tempfile.NamedTemporaryFile(dir=args.record.parent))
+        if args.sender == "paced":
+            print(f"Connecting to {args.host} via SSH to upload the sender (UDP {port})...",
+                  file=sys.stderr, flush=True)
+        with subprocess.Popen(ssh, stdin=subprocess.PIPE, stdout=output) as control:
             player = None
             try:
                 control.stdin.write(helper)
@@ -314,6 +454,15 @@ def direct_udp(args, viewer=None):
                         print(f"UDP {frames/(last-start):.1f} fps, {gaps} sequence gaps", file=sys.stderr)
                         frames = gaps = 0
                         start = last
+                if args.probe:
+                    if not control.returncode and args.record:
+                        duration, size = recording_summary(output)
+                        os.link(output.name, args.record)
+                        print(f"Saved timestamped VRX sample to {args.record} "
+                              f"({duration:.2f} s, {size / 1_000_000:.1f} MB)", file=sys.stderr)
+                        if duration + 1 < (args.seconds or 10):
+                            print("Warning: video ended before the requested duration", file=sys.stderr)
+                    return control.returncode
                 sys.exit("VRX UDP sender stopped")
             except BrokenPipeError:
                 if player and player.poll() is not None:
@@ -341,6 +490,10 @@ def direct_udp(args, viewer=None):
 
 
 def stream_vrx(args):
+    if args.replay:
+        return replay_capture(args)
+    if args.probe:
+        return direct_udp(args)
     if args.udp and args.qgc:
         return direct_udp(args)
     if args.udp and not (args.live or args.check):
@@ -421,15 +574,56 @@ if __name__ == "__main__":
     parser.add_argument("--host", default="root@192.168.3.1", help="SSH destination")
     parser.add_argument("--udp", action="store_true", help="send RTP directly from VRX to --live/--check (5601) or --qgc (5600)")
     parser.add_argument("--fps", type=int, default=60, help="camera frame rate (default 60)")
-    parser.add_argument("--buffer-ms", type=int, default=25,
-                        help="QGroundControl pacing delay in ms (default 25, 0 disables)")
+    sender = parser.add_mutually_exclusive_group()
+    sender.add_argument("--native", dest="sender", action="store_const", const="frame",
+                        help="native RTP sender, wait for complete pictures")
+    sender.add_argument("--slice", dest="sender", action="store_const", const="slice",
+                        help="native RTP sender, forward arriving slices")
+    sender.add_argument("--fixed", dest="sender", action="store_const", const="fixed",
+                        help="replay complete pictures at --fps instead of recorded intervals "
+                             "(paced in both --qgc and --check)")
+    sender.add_argument("--paced", dest="sender", action="store_const", const="paced",
+                        help="pace whole pictures on the VRX (--udp) or Mac (--replay) "
+                             "with a maximum planned wait of --buffer-ms")
+    parser.add_argument("--record", type=Path, help="save a timestamped --probe sample on the Mac "
+                        "(over 10 seconds streams via USB/SSH during capture)")
+    parser.add_argument("--seconds", type=int, help="probe for 1-120 seconds (default 10)")
+    parser.add_argument("--replay", type=Path, help="use a local recording instead of SSH")
+    parser.add_argument("--buffer-ms", type=int,
+                        help="maximum wait for --paced (0-45 ms, default 30), "
+                             "or SSH QGC pacing delay (0-200 ms, default 25)")
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--check", action="store_true", help="decode 360 frames without a window")
+    mode.add_argument("--probe", action="store_true", help="measure slice timing without forwarding video")
+    mode.add_argument("--check", action="store_true", help="decode 360 live frames or the full replay without a window")
     mode.add_argument("--live", action="store_true", help="render immediately using SDL2 and libavcodec")
     mode.add_argument("--buffered", action="store_true", help="play timed HEVC with FFmpeg packet flushing disabled")
-    mode.add_argument("--qgc", action="store_true", help="forward RTP/H.265 to QGroundControl on localhost UDP 5600")
+    mode.add_argument("--qgc", action="store_true", help="send RTP/H.265 to QGroundControl on UDP 5600")
+    args = parser.parse_args()
+    if args.sender in ("fixed", "paced"):
+        if args.sender == "fixed" and (not args.replay or args.udp):
+            parser.error("--fixed requires --replay without --udp")
+        if args.sender == "paced" and bool(args.replay) == args.udp:
+            parser.error("--paced requires exactly one of --udp or --replay")
+        if not 1 <= args.fps <= 240:
+            parser.error(f"--{args.sender} requires --fps between 1 and 240")
+    if args.buffer_ms is None:
+        args.buffer_ms = 30 if args.sender == "paced" else 25
+    elif (args.replay or args.udp) and args.sender != "paced":
+        parser.error("--buffer-ms with --udp or --replay requires --paced")
+    if args.sender == "paced" and not 0 <= args.buffer_ms <= 45:
+        parser.error("--paced requires --buffer-ms between 0 and 45")
+    if args.replay and not (args.probe or args.qgc or args.check):
+        parser.error("--replay needs --probe, --qgc or --check")
+    if args.replay and not args.probe and not args.sender:
+        parser.error("--replay playback needs --native, --slice, --fixed or --paced")
+    if args.sender and (not (args.udp or args.replay) or not (args.qgc or args.live or args.check)):
+        parser.error("select --udp or --replay and a supported playback mode")
+    if (args.record or args.seconds is not None) and (not args.probe or args.replay):
+        parser.error("--record and --seconds require a VRX --probe")
+    if args.seconds is not None and not 1 <= args.seconds <= 120:
+        parser.error("--seconds must be between 1 and 120")
     try:
-        sys.exit(stream_vrx(parser.parse_args()))
+        sys.exit(stream_vrx(args))
     except KeyboardInterrupt:
         sys.exit(130)
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:

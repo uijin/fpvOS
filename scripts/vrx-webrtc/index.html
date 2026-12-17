@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-Hant">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>fpvOS · Live HEVC</title>
+<style>
+*{box-sizing:border-box}
+body{background:#0c1116;color:#e9f0f5;margin:auto;max-width:1500px;padding:0 3vw 20px;font:15px system-ui,sans-serif}
+header,footer,nav{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header,footer{justify-content:space-between;padding:14px 0}
+strong{font-size:22px;letter-spacing:-1px}
+small,dt,footer{color:#9caebb;font-size:13px}
+button{padding:8px 14px;color:inherit;font:inherit;font-size:14px;background:#192430;border:1px solid #394956;border-radius:6px;cursor:pointer}
+button:hover,button:focus-visible{border-color:#63dfb5}
+#state{color:#67e5bb}
+#stage{position:relative;background:#000;overflow:hidden;border-radius:8px}
+video{display:block;width:100%;height:min(52.875vw,72vh);object-fit:contain}
+#stage:fullscreen video{height:100vh}
+#hint{position:absolute;inset:0;display:grid;place-items:center;pointer-events:none;text-align:center;padding:16px}
+dl{display:grid;grid-template-columns:repeat(6,1fr);margin-bottom:0;gap:14px 8px}
+dd{font-variant-numeric:tabular-nums;font-size:clamp(16px,2vw,23px);margin:4px 0}
+@media(max-width:760px){dl{grid-template-columns:repeat(3,1fr)}header,footer{gap:8px}}
+</style>
+<header>
+  <nav><strong>fpvOS</strong><small>VRX PRO　/　H.265</small><span role="status" id="state">準備中</span></nav>
+  <nav><button id="toggle">停止</button><button id="full">全螢幕</button></nav>
+</header>
+<main>
+  <div id="stage"><video muted autoplay playsinline></video><div id="hint">等待相機影像</div></div>
+  <dl>
+    <div><dt>接收 fps</dt><dd id="rx">—</dd></div>
+    <div><dt>解碼 fps</dt><dd id="decode">—</dd></div>
+    <div><dt>提交合成 fps</dt><dd id="present">—</dd></div>
+    <div><dt>接收 Mbps</dt><dd id="rate">—</dd></div>
+    <div><dt>緩衝 ms</dt><dd id="buffer">—</dd></div>
+    <div><dt>累計丟幀</dt><dd id="drops">—</dd></div>
+  </dl>
+</main>
+<footer><span id="source">WebRTC</span><span>緩衝時間僅含接收端抖動緩衝區</span></footer>
+<script src="/viewer.js"></script>
+</html>

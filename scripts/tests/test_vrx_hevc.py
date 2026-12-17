@@ -2,10 +2,12 @@
 
 from io import BytesIO
 from pathlib import Path
+import re
 import runpy
 import shutil
 import socket
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import Mock
 
@@ -42,6 +44,47 @@ class VrxHevc(unittest.TestCase):
         self.assertIn(b'rtp://$peer:$2', sender)
         self.assertIn(b'-c:v copy', sender)
         self.assertIn(b'SSH_CONNECTION', sender)
+
+    @unittest.skipUnless(shutil.which('ffmpeg'), 'requires FFmpeg')
+    def test_vrx_rtp_repeated_parameter_sets(self):
+        # The diagnostic cache and the air stream can both deliver parameter
+        # sets before the first keyframe. Stress FFmpeg's SDP conversion limit.
+        if b'libx265' not in subprocess.check_output(['ffmpeg', '-hide_banner', '-encoders']):
+            self.skipTest('requires libx265 to generate a short sample')
+        sample = subprocess.check_output([
+            'ffmpeg', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=160x120:r=60',
+            '-frames:v', '4', '-c:v', 'libx265', '-x265-params', 'log-level=error:bframes=0',
+            '-f', 'hevc', '-'], timeout=10)
+        params = b''.join(PREFIX + nal for nal in re.split(b'\x00\x00\x00?\x01', sample)
+                          if nal and nal[0] >> 1 in (32, 33, 34))
+        self.assertTrue(params)
+        sender = script['udp_script']().decode().split('fps=$1\n', 1)[1].split('\n{\n', 1)[0]
+        # Ask the actual shell for its output arguments, then use a file
+        # instead of a network socket so the regression runs offline.
+        for tee, fps in [(True, 60), (True, 100), (False, 60)]:
+            with self.subTest(tee=tee, fps=fps), tempfile.TemporaryDirectory() as tmp:
+                probe = 'ffmpeg() { echo " E  tee muxer"; }' if tee else 'ffmpeg() { :; }'
+                cmd = probe + '\npeer=127.0.0.1; fps=$1\n' + sender + '\nprintf "%s\\0" "$@"'
+                raw = subprocess.check_output(['sh', '-eu', '-c', cmd, 'test', str(fps), '5600'],
+                                              stderr=subprocess.PIPE)
+                args = raw.decode().split('\0')[:-1]
+                url = 'rtp://127.0.0.1:5600?pkt_size=1200'
+                self.assertTrue(args[-1].endswith(url))
+                if tee:
+                    args[-1] = args[-1].replace(']' + url, ':pkt_size=1200]video.rtp')
+                else:
+                    args[-1:] = ['-pkt_size', '1200', 'video.rtp']
+                output = subprocess.check_output([
+                    'ffmpeg', '-v', 'error', '-f', 'hevc', '-framerate', str(fps),
+                    '-i', 'pipe:0', *args], input=params * 20 + sample, cwd=tmp, timeout=10)
+                self.assertNotIn(b'SDP:', output)
+                data = (Path(tmp) / 'video.rtp').read_bytes()
+                # Locate marker packets by payload type and the same SSRC.
+                stamps = [int.from_bytes(m[1], 'big') for m in re.finditer(
+                    rb'\x80\xe0..(....)' + re.escape(data[8:12]), data, re.DOTALL)]
+                self.assertEqual(len(stamps), 4)
+                self.assertEqual([(x - stamps[0]) % 2**32 for x in stamps],
+                                 [i * 90000 // fps for i in range(4)])
 
     def test_buffered_playback(self):
         mux, player = script['buffered_commands'](60)

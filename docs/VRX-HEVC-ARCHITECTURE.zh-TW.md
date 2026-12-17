@@ -2,7 +2,7 @@
 
 **目前已能由 VRX 直接將 H.265 以 RTP/UDP 送到 Mac 的 QGroundControl（UDP 5600）。** 視訊走 USB CDC-NCM 網路，SSH 負責部署、啟停與維持工作階段。VRX 上的 FFmpeg 只封裝原始碼流，不重新編碼，也不疊加 VRX 的 HUD 或選單。
 
-目前仍靠診斷擷取檔與外部程式轉送。將 RTP 轉送整合進 `kestrel-gnd` 是下一步提案，尚未實作。
+目前仍靠診斷擷取檔與外部程式轉送。下圖說明預設的 FFmpeg 路徑。另有[原生 Go 整幀與逐片轉送實驗](VRX-SLICE.zh-TW.md)，可在相同擷取條件下比較兩種封裝時機。將 RTP 轉送整合進 `kestrel-gnd` 仍是提案。
 
 相關文件包括[啟動與播放指南](VRX-HEVC.md)及[重刷 fpvOS 後的操作清單](VRX-POST-FLASH.zh-TW.md)。
 
@@ -85,6 +85,8 @@ Spectator View 的預設值見[使用指南](GUIDE.md#the-wifi-spectator-view)�
 若要比較方案，可固定相機模式、接收端和螢幕更新率，讓相機拍攝毫秒計時器，再用另一台高速攝影機同時拍下計時器與 Mac 預覽。逐格比較兩者讀值，記錄多次樣本的中位數和第 95 百分位數。長時間桌面測試時，請持續為 Air Unit 送風散熱。
 
 ## 4. 原生 RTP Forwarder 設計提案
+
+以下為完整畫面的整合方案。若要在第一片抵達時就轉送，需在 `VideoOut::nal()` 驗證切片後分流。`on_picture()` 只在畫面重組結束時收到通知。
 
 建議新增 `RtpForwardSink`，實作現有的 `bus::VideoSink` 介面。讓它與 `DvrSink` 並列接收壓縮影像，省去診斷擷取、外部 Go 過濾程式及 FFmpeg 封裝程序。
 
