@@ -1,0 +1,315 @@
+// Experimental VRX-side HEVC probe and USB sender, also built for host replay.
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"os/signal"
+	"syscall"
+	"time"
+)
+
+const magic = "FPVRAW1\n"
+const chunkSize = 65536
+const recordLimit = 32 << 20
+
+// Length-prefixed datagrams for offline decoding without a UDP socket.
+type packetPipe struct{ io.Writer }
+
+func (p packetPipe) Write(data []byte) (int, error) {
+	if err := binary.Write(p.Writer, binary.BigEndian, uint16(len(data))); err != nil {
+		return 0, err
+	}
+	return p.Writer.Write(data)
+}
+
+func recordChunk(w io.Writer, at int64, data []byte) error {
+	var h [12]byte
+	binary.BigEndian.PutUint64(h[:], uint64(at))
+	binary.BigEndian.PutUint32(h[8:], uint32(len(data)))
+	if _, err := w.Write(h[:]); err != nil {
+		return err
+	}
+	_, err := w.Write(data)
+	return err
+}
+
+func replay(r io.Reader, s *stream, output *replayOutput) error {
+	buf := make([]byte, chunkSize)
+	if _, err := io.ReadFull(r, buf[:len(magic)]); err != nil || string(buf[:len(magic)]) != magic {
+		return fmt.Errorf("expected FPVRAW1 recording")
+	}
+	var last int64
+	var start time.Time
+	if output != nil {
+		start = output.now()
+	}
+	for {
+		var h [12]byte
+		if _, err := io.ReadFull(r, h[:]); err != nil {
+			return fmt.Errorf("incomplete sample: %w", err)
+		}
+		at := int64(binary.BigEndian.Uint64(h[:]))
+		n := binary.BigEndian.Uint32(h[8:])
+		if n > chunkSize || at < last || at > 300000000 {
+			return fmt.Errorf("invalid capture record")
+		}
+		if _, err := io.ReadFull(r, buf[:n]); err != nil {
+			return fmt.Errorf("short capture chunk: %w", err)
+		}
+		if output != nil {
+			ready := start.Add(time.Duration(at) * time.Microsecond)
+			if output.buffer != nil {
+				// Each picture completed by this read has the same earliest
+				// send time, even when several arrive in a single chunk.
+				output.buffer.ready = ready
+			} else if output.fps == 0 {
+				output.sleep(ready.Sub(output.now()))
+			}
+		}
+		if err := s.feed(buf[:n], at, n == 0); err != nil {
+			return err
+		}
+		s.stats.report(at, n == 0)
+		if n == 0 {
+			return nil
+		}
+		last = at
+	}
+}
+
+// A connected UDP socket may report a closed local port on the *next*
+// write. Retrying just that datagram would lose part of the first IDR.
+// Only restart while no complete picture has been sent.
+func replayQGC(f io.ReadSeeker, s *stream, output *replayOutput) error {
+	const delay = 500 * time.Millisecond
+	deadline := output.now().Add(10 * time.Second)
+	waiting := false
+	for {
+		err := replay(f, s, output)
+		if !errors.Is(err, syscall.ECONNREFUSED) {
+			return err
+		}
+		if s.sent != 0 || output.now().Add(delay).After(deadline) {
+			return fmt.Errorf("check QGroundControl's UDP H.265 listener on 0.0.0.0:5600: %w", err)
+		}
+		if !waiting {
+			fmt.Fprintln(os.Stderr, "Waiting for QGroundControl to listen on UDP 5600. Retrying from the first keyframe...")
+			waiting = true
+		}
+		output.sleep(delay)
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return err
+		}
+		// Start a new RTP session and exclude failed attempts from the
+		// playback clock and the in-flight buffer measurements.
+		rtp, err := newSender(output, int(s.rtp.fps))
+		if err != nil {
+			return err
+		}
+		*s = stream{early: s.early, rtp: rtp}
+		*output = replayOutput{out: output.out, fps: output.fps, now: output.now, sleep: output.sleep, buffer: output.buffer}
+		if b := output.buffer; b != nil {
+			*b = pictureBuffer{limit: b.limit}
+		}
+	}
+}
+
+// The Mac keeps stdin open until playback stops. Use a separate process group
+// so a stop also interrupts cat/usleep and runs the capture script's EXIT trap.
+func capture(script string, s *stream, seconds int, record bool, paced *replayOutput) error {
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "sh", "-c", script)
+	cmd.Stderr = os.Stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM) }
+	cmd.WaitDelay = 2 * time.Second
+	r, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	if err = cmd.Start(); err != nil {
+		return err
+	}
+	defer func() { cancel(); cmd.Wait() }()
+	go func() { _, _ = io.Copy(io.Discard, os.Stdin); cancel() }()
+	if paced != nil {
+		return capturePaced(ctx, r, s, paced)
+	}
+
+	// Keep the default short probe isolated from SSH traffic. For longer
+	// recordings, timestamp each read here and drain batches independently.
+	var sample bytes.Buffer
+	var upload *sampleUpload
+	if record {
+		sample.WriteString(magic)
+		if seconds > 10 {
+			upload = startUpload(os.Stdout)
+			defer upload.stop()
+			fmt.Fprintf(os.Stderr, "Recording %ds over USB/SSH to the Mac\n", seconds)
+		}
+	}
+	buf := make([]byte, chunkSize)
+	var start time.Time
+	var at int64
+	for {
+		n, readErr := r.Read(buf)
+		if n > 0 {
+			now := time.Now()
+			if start.IsZero() {
+				start = now
+				if s.rtp == nil {
+					defer time.AfterFunc(time.Duration(seconds)*time.Second, cancel).Stop()
+				}
+			}
+			at = now.Sub(start).Microseconds()
+			if record {
+				if upload == nil && sample.Len()+n+24 > recordLimit {
+					fmt.Fprintln(os.Stderr, "Recording stopped early at 32 MiB. Use --seconds 11 or longer to stream to the Mac.")
+					break
+				}
+				if err := recordChunk(&sample, at, buf[:n]); err != nil {
+					return err
+				}
+				if upload != nil && sample.Len() >= uploadBlockSize {
+					if err := upload.enqueue(&sample); err != nil {
+						return err
+					}
+				}
+			}
+			if err := s.feed(buf[:n], at, false); err != nil {
+				return err
+			}
+			s.stats.report(at, false)
+		}
+		if readErr != nil {
+			if ctx.Err() == nil {
+				return fmt.Errorf("VRX capture ended: %w", readErr)
+			}
+			break
+		}
+	}
+	cancel()
+	if s.rtp != nil {
+		return nil
+	}
+	if err := s.feed(nil, at, true); err != nil {
+		return err
+	}
+	s.stats.report(at, true)
+	if record {
+		if err := recordChunk(&sample, at, nil); err != nil {
+			return err
+		}
+		if upload != nil {
+			// Only write the tail once all preceding blocks are on stdout.
+			upload.stop()
+			if err := <-upload.result; err != nil {
+				return err
+			}
+		}
+		_, err = sample.WriteTo(os.Stdout)
+	}
+	return err
+}
+
+func run() error {
+	mode := flag.String("mode", "probe", "probe, frame, slice, paced or fixed (replay only)")
+	bufferMS := flag.Int("buffer-ms", 30, "maximum planned hold in paced mode, 0-45 ms")
+	fps := flag.Int("fps", 60, "camera fps")
+	dest := flag.String("dest", "", "RTP target")
+	script := flag.String("capture", "", "VRX capture shell")
+	seconds := flag.Int("seconds", 10, "probe duration")
+	record := flag.Bool("record", false, "write timestamped raw probe to stdout")
+	path := flag.String("replay", "", "FPVRAW1 input")
+	flag.Parse()
+	if *fps < 1 || *fps > 240 || *seconds < 1 || *seconds > 120 || (*path == "") == (*script == "") {
+		return fmt.Errorf("invalid capture/replay arguments")
+	}
+	timed := *mode == "fixed" || *mode == "paced"
+	if *mode == "fixed" && *path == "" {
+		return fmt.Errorf("%s mode requires -replay", *mode)
+	}
+	if *mode == "paced" && (*bufferMS < 0 || *bufferMS > 45) {
+		return fmt.Errorf("paced mode requires -buffer-ms between 0 and 45")
+	}
+	var output *replayOutput
+	s := &stream{early: *mode == "slice"}
+	switch *mode {
+	case "probe":
+	case "frame", "slice", "fixed", "paced":
+		var out io.Writer = packetPipe{os.Stdout}
+		if *dest != "" {
+			conn, err := net.Dial("udp4", *dest)
+			if err != nil {
+				return err
+			}
+			defer conn.Close()
+			out = conn
+		} else if *path == "" {
+			return fmt.Errorf("missing UDP target")
+		}
+		if timed || (*path != "" && *dest != "") {
+			output = &replayOutput{out: out, now: time.Now, sleep: time.Sleep}
+			if timed {
+				output.fps = *fps
+			}
+			if *mode == "paced" {
+				output.buffer = &pictureBuffer{limit: time.Duration(*bufferMS) * time.Millisecond}
+				fmt.Fprintf(os.Stderr, "Paced output: maximum planned wait %d ms after picture arrival\n", *bufferMS)
+			}
+			out = output
+		}
+		rtp, err := newSender(out, *fps)
+		if err != nil {
+			return err
+		}
+		s.rtp = rtp
+		fmt.Fprintf(os.Stderr, "RTP/H.265 %s mode at %d fps, waiting for random access picture\n", *mode, *fps)
+	default:
+		return fmt.Errorf("unknown mode %q", *mode)
+	}
+	if *path != "" {
+		f, err := os.Open(*path)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		if *dest == "127.0.0.1:5600" && output != nil {
+			err = replayQGC(f, s, output)
+		} else {
+			err = replay(f, s, output)
+		}
+		if output != nil && s.sent > 0 {
+			output.report("Replay")
+		}
+		if err != nil {
+			return err
+		}
+	} else if err := capture(*script, s, *seconds, *record, output); err != nil {
+		return err
+	}
+	if s.total == 0 {
+		return fmt.Errorf("no complete pictures")
+	}
+	if s.rtp != nil && s.sent == 0 {
+		return fmt.Errorf("no complete random access picture after synchronization")
+	}
+	return nil
+}
+
+func main() {
+	if err := run(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}

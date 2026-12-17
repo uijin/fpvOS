@@ -7,6 +7,24 @@ import (
 	"testing/iotest"
 )
 
+func TestUDPReadiness(t *testing.T) {
+	const key = "\x00\x00\x01\x26\x01\x80\x55"
+	const pred = "\x00\x00\x01\x02\x01\x80\x33"
+	for input, want := range map[string]string{
+		"":                "",
+		pred:              "",
+		pred + key + pred: "HEVC\n" + key + pred,
+	} {
+		var output bytes.Buffer
+		if err := stripHeaders(bytes.NewBufferString(input), &readyWriter{dst: &output}); err != nil {
+			t.Fatal(err)
+		}
+		if output.String() != want {
+			t.Fatalf("got %q, want %q", output.String(), want)
+		}
+	}
+}
+
 func TestStripHeaders(t *testing.T) {
 	const sc = "\x00\x00\x01"
 	const params = sc + "\x40\x01\x81"

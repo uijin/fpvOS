@@ -37,11 +37,30 @@ while :; do
     echo 6 > vrx-hevc.lock/request
     mv vrx-hevc.lock/request vdump.req
     tries=0
+    limit=2000
     while [ ! -s vdump.bin ] || [ -e vdump.req ]; do
         if [ "$first" = no ]; then cat <&3; fi
         tries=$((tries + 1))
-        if [ "$tries" -ge 2000 ]; then
-            echo 'No video. Check the Air Unit link and HDMI status.' >&2
+        # The receiver checks vdump.req only on a successful radio read.
+        # Give the initial connection another window for a link handshake.
+        if [ "$tries" -eq 2000 ] && [ "$first" = yes ] && [ -e vdump.req ]; then
+            echo 'Capture request still pending. Waiting for the receiver to resume video...' >&2
+            limit=4000
+        elif [ "$tries" -ge "$limit" ]; then
+            if ! pidof kestrel-gnd >/dev/null; then
+                echo 'No video: kestrel-gnd stopped during capture.' >&2
+            elif [ -e vdump.req ]; then
+                echo 'No video: kestrel-gnd did not consume /tmp/vdump.req.' >&2
+            else
+                echo 'No video: request consumed, but /tmp/vdump.bin is missing or empty.' >&2
+            fi
+            echo "HDMI: $(cat "$hdmi"); kestrel-gnd pid: $(pidof kestrel-gnd || true)" >&2
+            for log in /tmp/kestrel-gnd.log /var/log/kestrel-gnd.log; do
+                if [ -r "$log" ]; then
+                    tail -n 120 "$log" | grep -Ei 'pictures out in|ar8030:|hdmi|vdump|video silent|video dump' | tail -n 8 >&2
+                    break
+                fi
+            done
             exit 1
         fi
         usleep 5000
