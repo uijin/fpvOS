@@ -117,7 +117,8 @@ type picture struct {
 }
 
 type stream struct {
-	rtp          *rtpSender // nil when only collecting statistics
+	rtp          *rtpSender     // nil when only collecting statistics
+	onSent       func(*picture) // optional observer of each forwarded picture
 	early, keyed bool
 	stats        stats
 	startup      startupClock
@@ -164,6 +165,9 @@ func (s *stream) finish() error {
 			return err
 		}
 		s.stats.sentPicture(p)
+		if s.onSent != nil {
+			s.onSent(p)
+		}
 		s.sent++
 		s.keyed = true
 	}

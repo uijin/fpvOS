@@ -1,6 +1,7 @@
 """Exercise the VRX senders over recorded AR8030 reads without USB or UDP."""
 import argparse
 import io
+import os
 from pathlib import Path
 import re
 import runpy
@@ -10,6 +11,8 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 
 CLI = Path(__file__).resolve().parents[1] / "vrx-hevc.py"
@@ -72,14 +75,19 @@ class NativeForward(unittest.TestCase):
                      "--paced --udp --qgc --fps 0", "--paced --replay none --fixed --check",
                      "--paced --replay none --probe", "--paced --replay none --check --buffer-ms -1",
                      "--paced --replay none --qgc --buffer-ms 46", "--native --replay none --qgc --buffer-ms 30",
-                     "--probe --seconds 0", "--replay none --check", "--record none --qgc"]:
+                     "--probe --seconds 0", "--replay none --check", "--record none --qgc",
+                     "--fine-poll --qgc", "--fine-poll --udp --qgc", "--fine-poll --replay none --probe",
+                     "--timing", "--timing --udp", "--timing --replay none --paced",
+                     "--timing --replay none --qgc", "--timing --replay none --buffer-ms 101"]:
             self.assertEqual(subprocess.run([sys.executable, str(CLI), *args.split()],
                                            capture_output=True).returncode, 2)
 
     def test_shell(self):
         for mode in ["frame", "slice", "paced", None]:
-            args = argparse.Namespace(sender=mode, probe=not mode, record=True, seconds=10, fps=60, buffer_ms=20)
+            args = argparse.Namespace(sender=mode, probe=not mode, record=True, seconds=10, fps=60, buffer_ms=20,
+                                      fine_poll=mode == "slice")
             cmd = shlex.split(vrx["sender_command"](args, 5600, 12345))
+            self.assertEqual("-fine-poll" in cmd, mode == "slice")
             self.assertEqual(cmd[4:6], ["12345", "5600" if mode else "0"])
             self.assertEqual(cmd[cmd.index("-mode")+1], mode or "probe")
             self.assertEqual(cmd[cmd.index("-capture")+1], CLI.with_suffix(".sh").read_text())
@@ -152,7 +160,7 @@ class NativeForward(unittest.TestCase):
             helper = folder / "rtp"
             vrx["build_sender"](helper, True, host=True)
             args = argparse.Namespace(sender=None, fps=60, probe=True, record=folder / "sample.fpv",
-                                      seconds=1, host="root@192.168.3.1")
+                                      seconds=1, host="root@192.168.3.1", fine_poll=False)
             popen = subprocess.Popen
 
             def launch(cmd, **kwargs):
@@ -230,9 +238,146 @@ class PacedReplay(unittest.TestCase):
                     str(30 if limit is None else limit), "-dest", "127.0.0.1:5600"])
 
 
+    def test_timing_arguments(self):
+        from unittest.mock import patch
+        for limit in [None, 0, 45, 100]:
+            argv = [str(CLI), "--replay", "flight.fpv", "--timing"]
+            if limit is not None:
+                argv.extend(["--buffer-ms", str(limit)])
+            with patch.object(sys, "argv", argv), patch("subprocess.run") as run:
+                run.return_value.returncode = 0
+                with self.assertRaises(SystemExit) as exit_code:
+                    runpy.run_path(str(CLI), run_name="__main__")
+                self.assertEqual(exit_code.exception.code, 0)
+                # The build, then the comparison: nothing is sent or decoded.
+                self.assertEqual(run.call_count, 2)
+                self.assertEqual(run.call_args.args[0][1:], [
+                    "-replay", "flight.fpv", "-fps", "60", "-mode", "timing", "-buffer-ms",
+                    str(30 if limit is None else limit)])
+
+
+class FakeKestrel(threading.Thread):
+    """kestrel-gnd's on-demand dump, as radio/ar8030_link.cpp writes it.
+
+    Video arrives whether or not it is dumped: here, consecutive 32-bit
+    numbers. A request is looked for at intervals. One closes the current
+    file and sets the name the next write opens, truncating. A radio
+    reconnect closes the file too, and the next write appends by name.
+    """
+
+    def __init__(self, folder, reconnect_after=None):
+        super().__init__(daemon=True)
+        self.folder, self.reconnect_after = Path(folder), reconnect_after
+        self.stop, self.created, self.reopened = threading.Event(), 0, 0
+
+    def run(self):
+        number = written = 0
+        dump = dumping = None
+        checked = until = first = 0
+        while not self.stop.is_set():
+            now = time.monotonic()
+            if now - checked >= .1:
+                checked = now
+                request = self.folder / "vdump.req"
+                if request.exists():
+                    seconds = int(request.read_text())
+                    request.unlink()
+                    if dump:
+                        dump.close()
+                        dump = None
+                    (self.folder / "vdump.ps").write_bytes(b"PS")
+                    dumping, written, until = self.folder / "vdump.bin", 0, now + seconds
+            if until and now >= until:
+                if dump:
+                    dump.close()
+                dump = dumping = until = None
+            if dump and self.reconnect_after and not self.reopened and now - first >= self.reconnect_after:
+                dump.close()
+                dump = None
+                self.reopened = 1
+            data = b"".join(struct.pack(">I", number + i) for i in range(64))
+            number += 64
+            if dumping:
+                if not dump:
+                    # stdio's block buffer: the tail of a write waits for the next.
+                    dump = open(dumping, "ab" if written else "wb", buffering=4096)
+                    self.created += not written
+                    first = first or now
+                dump.write(data)
+                written += len(data)
+            time.sleep(.001)
+        if dump:
+            dump.close()
+
+
+class CaptureScript(unittest.TestCase):
+    """vrx-hevc.sh against a stand-in for kestrel-gnd: every byte once, in order."""
+
+    def capture(self, follow, reconnect_after=None, seconds=5):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            box, shims = tmp / "tmp", tmp / "bin"
+            box.mkdir()
+            shims.mkdir()
+            for name, body in {"pidof": "echo 1", "strings": "echo /tmp/vdump.req", "usleep": "sleep 0.005",
+                               "df": "echo 'Filesystem 1K-blocks Used Available'; echo 'tmpfs 1 1 9999999'"}.items():
+                (shims / name).write_text(f"#!/bin/sh\n{body}\n")
+                (shims / name).chmod(0o755)
+            script = CLI.with_suffix(".sh").read_text()
+            self.assertEqual(script.count("cd /tmp\n"), 1)
+            script = script.replace("cd /tmp\n", f"cd {shlex.quote(str(box))}\n")
+            env = dict(os.environ, PATH=f"{shims}{os.pathsep}{os.environ['PATH']}")
+            env.pop("VRX_FOLLOW", None)
+            if follow:
+                env["VRX_FOLLOW"] = str(tmp / "rtp")
+                vrx["build_sender"](tmp / "rtp", True, host=True)
+            kestrel = FakeKestrel(box, reconnect_after)
+            kestrel.start()
+            reader = subprocess.Popen(["sh", "-c", script], env=env, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE, start_new_session=True)
+            output = bytearray()
+            collect = threading.Thread(target=lambda: output.extend(reader.stdout.read()), daemon=True)
+            collect.start()
+            try:
+                time.sleep(seconds)
+                self.assertIsNone(reader.poll(), "the capture stopped by itself")
+            finally:
+                os.killpg(reader.pid, 15)
+                reader.wait(timeout=5)
+                kestrel.stop.set()
+                kestrel.join(timeout=5)
+            collect.join(timeout=5)
+            errors = reader.stderr.read().decode()
+            reader.stdout.close()
+            reader.stderr.close()
+            # The script's own files are gone. kestrel may have written one more.
+            self.assertEqual({p.name for p in box.iterdir()} - {"vdump.bin", "vdump.ps"}, set(), errors)
+            return bytes(output), kestrel
+
+    def check(self, output, kestrel, seconds):
+        self.assertEqual(output[:2], b"PS")
+        numbers = struct.unpack(f">{(len(output) - 2) // 4}I", output[2:2 + (len(output) - 2) // 4 * 4])
+        self.assertGreater(len(numbers), 64 * 400 * (seconds - 2))
+        breaks = [i for i in range(1, len(numbers)) if numbers[i] != numbers[i - 1] + 1]
+        self.assertEqual(breaks, [], f"lost or repeated data at {breaks[:3]} of {len(numbers)}")
+        self.assertGreaterEqual(kestrel.created, 2, "no rotation in this run")
+
+    @unittest.skipUnless(shutil.which("go"), "requires Go")
+    def test_follow_across_rotation_and_reconnect(self):
+        output, kestrel = self.capture(True, reconnect_after=1.5, seconds=6)
+        self.assertEqual(kestrel.reopened, 1)
+        self.check(output, kestrel, 6)
+
+    @unittest.skipUnless(Path("/proc/uptime").exists(), "the default reader needs /proc/uptime")
+    def test_default_reader_across_rotation(self):
+        output, kestrel = self.capture(False, seconds=5)
+        self.check(output, kestrel, 5)
+
+
 class RecordingValidation(unittest.TestCase):
     def test_long_probe(self):
-        args = argparse.Namespace(sender=None, fps=60, probe=True, record=Path("flight.fpv"), seconds=120)
+        args = argparse.Namespace(sender=None, fps=60, probe=True, record=Path("flight.fpv"), seconds=120,
+                                  fine_poll=False)
         cmd = shlex.split(vrx["sender_command"](args, 5600, 12345))
         self.assertEqual(cmd[cmd.index("-seconds")+1], "120")
         self.assertIn("-record", cmd)

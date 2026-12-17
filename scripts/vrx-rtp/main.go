@@ -2,6 +2,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
@@ -125,10 +126,19 @@ func replayQGC(f io.ReadSeeker, s *stream, output *replayOutput) error {
 
 // The Mac keeps stdin open until playback stops. Use a separate process group
 // so a stop also interrupts cat/usleep and runs the capture script's EXIT trap.
-func capture(script string, s *stream, seconds int, record bool, paced *replayOutput) error {
+func capture(script string, s *stream, seconds int, record bool, paced *replayOutput, finePoll bool) error {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "sh", "-c", script)
+	if finePoll {
+		// The script reads its dump file through this binary (follow.go).
+		self, err := os.Executable()
+		if err != nil {
+			return err
+		}
+		cmd.Env = append(os.Environ(), "VRX_FOLLOW="+self)
+		fmt.Fprintln(os.Stderr, "Capture: reading the dump file every 1 ms")
+	}
 	cmd.Stderr = os.Stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM) }
@@ -223,14 +233,15 @@ func capture(script string, s *stream, seconds int, record bool, paced *replayOu
 }
 
 func run() error {
-	mode := flag.String("mode", "probe", "probe, frame, slice, paced or fixed (replay only)")
-	bufferMS := flag.Int("buffer-ms", 30, "maximum planned hold in paced mode, 0-45 ms")
+	mode := flag.String("mode", "probe", "probe, frame, slice, paced, fixed or timing (the last two replay only)")
+	bufferMS := flag.Int("buffer-ms", 30, "maximum planned hold in paced mode, 0-45 ms; the limit compared in timing mode")
 	fps := flag.Int("fps", 60, "camera fps")
 	dest := flag.String("dest", "", "RTP target")
 	script := flag.String("capture", "", "VRX capture shell")
 	seconds := flag.Int("seconds", 10, "probe duration")
 	record := flag.Bool("record", false, "write timestamped raw probe to stdout")
 	path := flag.String("replay", "", "FPVRAW1 input")
+	finePoll := flag.Bool("fine-poll", false, "read the capture file every 1 ms instead of with cat and usleep")
 	flag.Parse()
 	if *fps < 1 || *fps > 240 || *seconds < 1 || *seconds > 120 || (*path == "") == (*script == "") {
 		return fmt.Errorf("invalid capture/replay arguments")
@@ -241,6 +252,22 @@ func run() error {
 	}
 	if *mode == "paced" && (*bufferMS < 0 || *bufferMS > 45) {
 		return fmt.Errorf("paced mode requires -buffer-ms between 0 and 45")
+	}
+	if *mode == "timing" {
+		// Compare send schedules on a recording. Nothing is sent.
+		if *path == "" || *bufferMS < 0 || *bufferMS > 100 {
+			return fmt.Errorf("timing mode requires -replay and -buffer-ms between 0 and 100")
+		}
+		f, err := os.Open(*path)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		rec, err := loadArrivals(bufio.NewReaderSize(f, 1<<20))
+		if err != nil {
+			return err
+		}
+		return reportTiming(os.Stdout, rec, *fps, time.Duration(*bufferMS)*time.Millisecond)
 	}
 	var output *replayOutput
 	s := &stream{early: *mode == "slice"}
@@ -295,7 +322,7 @@ func run() error {
 		if err != nil {
 			return err
 		}
-	} else if err := capture(*script, s, *seconds, *record, output); err != nil {
+	} else if err := capture(*script, s, *seconds, *record, output, *finePoll); err != nil {
 		return err
 	}
 	if s.total == 0 {
@@ -308,6 +335,9 @@ func run() error {
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "follow" {
+		os.Exit(followCommand(os.Args[2:]))
+	}
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
