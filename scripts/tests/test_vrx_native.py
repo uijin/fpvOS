@@ -77,6 +77,8 @@ class NativeForward(unittest.TestCase):
                      "--paced --replay none --qgc --buffer-ms 46", "--native --replay none --qgc --buffer-ms 30",
                      "--probe --seconds 0", "--replay none --check", "--record none --qgc",
                      "--fine-poll --qgc", "--fine-poll --udp --qgc", "--fine-poll --replay none --probe",
+                     "--timing-log x --udp --qgc", "--timing-log x --probe",
+                     "--timing-log x --replay none --paced --qgc",
                      "--timing", "--timing --udp", "--timing --replay none --paced",
                      "--timing --replay none --qgc", "--timing --replay none --buffer-ms 101"]:
             self.assertEqual(subprocess.run([sys.executable, str(CLI), *args.split()],
@@ -85,9 +87,10 @@ class NativeForward(unittest.TestCase):
     def test_shell(self):
         for mode in ["frame", "slice", "paced", None]:
             args = argparse.Namespace(sender=mode, probe=not mode, record=True, seconds=10, fps=60, buffer_ms=20,
-                                      fine_poll=mode == "slice")
+                                      fine_poll=mode == "slice", timing_log=Path("x") if mode == "paced" else None)
             cmd = shlex.split(vrx["sender_command"](args, 5600, 12345))
             self.assertEqual("-fine-poll" in cmd, mode == "slice")
+            self.assertEqual("-timing-log" in cmd, mode == "paced")
             self.assertEqual(cmd[4:6], ["12345", "5600" if mode else "0"])
             self.assertEqual(cmd[cmd.index("-mode")+1], mode or "probe")
             self.assertEqual(cmd[cmd.index("-capture")+1], CLI.with_suffix(".sh").read_text())
@@ -160,7 +163,7 @@ class NativeForward(unittest.TestCase):
             helper = folder / "rtp"
             vrx["build_sender"](helper, True, host=True)
             args = argparse.Namespace(sender=None, fps=60, probe=True, record=folder / "sample.fpv",
-                                      seconds=1, host="root@192.168.3.1", fine_poll=False)
+                                      seconds=1, host="root@192.168.3.1", fine_poll=False, timing_log=None)
             popen = subprocess.Popen
 
             def launch(cmd, **kwargs):
@@ -254,6 +257,22 @@ class PacedReplay(unittest.TestCase):
                 self.assertEqual(run.call_args.args[0][1:], [
                     "-replay", "flight.fpv", "-fps", "60", "-mode", "timing", "-buffer-ms",
                     str(30 if limit is None else limit)])
+
+
+class TimingLog(unittest.TestCase):
+    def test_saved_even_when_cut_short(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, body, pictures in [
+                    ("whole", b"FPVTIMING1\n0\t1\t1\t4\t0\n9\t2\t0\t4\t9\n", 2),
+                    ("cut", b"FPVTIMING1\n0\t1\t1\t4\t0\n9\t2\t0", 1),
+                    ("empty", b"FPVTIMING1\n", 0), ("nothing", b"", 0), ("other", b"FPVRAW1\n", 0)]:
+                path = Path(tmp) / name
+                with tempfile.NamedTemporaryFile(dir=tmp) as output:
+                    output.write(body)
+                    self.assertEqual(vrx["save_timing_log"](output, path), pictures)
+                self.assertEqual(path.exists(), pictures > 0)
+                if pictures:
+                    self.assertEqual(path.read_bytes(), body)
 
 
 class FakeKestrel(threading.Thread):
@@ -377,7 +396,7 @@ class CaptureScript(unittest.TestCase):
 class RecordingValidation(unittest.TestCase):
     def test_long_probe(self):
         args = argparse.Namespace(sender=None, fps=60, probe=True, record=Path("flight.fpv"), seconds=120,
-                                  fine_poll=False)
+                                  fine_poll=False, timing_log=None)
         cmd = shlex.split(vrx["sender_command"](args, 5600, 12345))
         self.assertEqual(cmd[cmd.index("-seconds")+1], "120")
         self.assertIn("-record", cmd)

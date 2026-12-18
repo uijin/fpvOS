@@ -82,6 +82,7 @@ func sendLive(ctx context.Context, reads <-chan liveRead, s *stream, output *rep
 			}
 			if start.IsZero() {
 				start, lastReport = read.ready, read.ready
+				s.started = start
 			}
 			// A stalled writer can leave stale data even in a short queue.
 			// Skip it and resynchronize once a fresh read is available.
@@ -94,7 +95,7 @@ func sendLive(ctx context.Context, reads <-chan liveRead, s *stream, output *rep
 				// Require a fresh header before accepting video again.
 				s.discard()
 				*s = stream{resync: true, rtp: s.rtp, ps: s.ps, stats: s.stats, total: s.total, sent: s.sent,
-					startup: startupClock{done: true}}
+					startup: startupClock{done: true}, onSent: s.onSent, started: s.started}
 				output.frame = 0
 			}
 			next = read.seq + 1

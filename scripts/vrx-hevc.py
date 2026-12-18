@@ -265,6 +265,8 @@ def sender_command(args, port, size):
         cmd.extend(["-buffer-ms", str(args.buffer_ms)])
     if args.fine_poll:
         cmd.append("-fine-poll")
+    if args.timing_log:
+        cmd.append("-timing-log")
     if args.probe:
         cmd.extend(["-seconds", str(args.seconds or 10)])
         if args.record:
@@ -376,6 +378,18 @@ def recording_summary(output):
         last = at
 
 
+def save_timing_log(output, path):
+    """Publish what the VRX sent of its timing log, even if the session was cut short."""
+    output.flush()
+    output.seek(0)
+    if output.readline() != b"FPVTIMING1\n":
+        return 0
+    pictures = sum(line.endswith(b"\n") for line in output)
+    if pictures:
+        os.link(output.name, path)
+    return pictures
+
+
 def direct_udp(args, viewer=None):
     if not 1 <= args.fps <= 240:
         raise ValueError("Expected 1 to 240 fps")
@@ -402,12 +416,13 @@ def direct_udp(args, viewer=None):
         ssh = ["ssh", "-T", "-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=10",
                "-o", "ServerAliveCountMax=3", "--", args.host, remote]
         output = subprocess.DEVNULL
-        if args.record:
-            if args.record.exists() or args.record.is_symlink():
-                raise ValueError(f"Recording already exists: {args.record}")
+        saved = args.record or args.timing_log
+        if saved:
+            if saved.exists() or saved.is_symlink():
+                raise ValueError(f"Recording already exists: {saved}")
             # Publish only after the transfer succeeds. A failed SSH session
             # must not leave an empty file that blocks retrying the command.
-            output = stack.enter_context(tempfile.NamedTemporaryFile(dir=args.record.parent))
+            output = stack.enter_context(tempfile.NamedTemporaryFile(dir=saved.parent))
         if args.sender == "paced":
             print(f"Connecting to {args.host} via SSH to upload the sender (UDP {port})...",
                   file=sys.stderr, flush=True)
@@ -493,6 +508,12 @@ def direct_udp(args, viewer=None):
                     control.wait(timeout=3)
                 except subprocess.TimeoutExpired:
                     control.terminate()
+                if args.timing_log:
+                    # The VRX writes the log every second: a stopped session keeps the rest.
+                    control.wait()
+                    pictures = save_timing_log(output, args.timing_log)
+                    print(f"Saved the timing of {pictures} pictures to {args.timing_log}" if pictures
+                          else "No timing log: no picture was sent", file=sys.stderr)
 
 
 def stream_vrx(args):
@@ -595,6 +616,9 @@ if __name__ == "__main__":
                         "(over 10 seconds streams via USB/SSH during capture)")
     parser.add_argument("--seconds", type=int, help="probe for 1-120 seconds (default 10)")
     parser.add_argument("--replay", type=Path, help="use a local recording instead of SSH")
+    parser.add_argument("--timing-log", type=Path,
+                        help="with --udp and the native sender: save each sent picture's arrival and send "
+                             "time (no video) for --replay ... --timing")
     parser.add_argument("--fine-poll", action="store_true",
                         help="experimental: the native sender or --probe reads the VRX capture file "
                              "every 1 ms, instead of about every 10 ms with cat and usleep")
@@ -613,6 +637,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.timing and (not args.replay or args.sender or args.udp):
         parser.error("--timing requires --replay alone")
+    if args.timing_log and (args.replay or args.probe or not (args.udp and args.sender)):
+        parser.error("--timing-log requires --udp with --native, --slice or --paced")
     if args.fine_poll and (args.replay or not (args.probe or (args.udp and args.sender))):
         parser.error("--fine-poll requires --probe, or --udp with --native, --slice or --paced")
     if args.sender in ("fixed", "paced"):

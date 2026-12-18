@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"time"
 )
 
 const maxPicture = 4 << 20
@@ -119,6 +120,7 @@ type picture struct {
 type stream struct {
 	rtp          *rtpSender     // nil when only collecting statistics
 	onSent       func(*picture) // optional observer of each forwarded picture
+	started      time.Time      // live: the first read, which 'at' counts from
 	early, keyed bool
 	stats        stats
 	startup      startupClock

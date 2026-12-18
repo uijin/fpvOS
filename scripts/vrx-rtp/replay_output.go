@@ -121,16 +121,25 @@ func (p *replayOutput) report(label string) {
 	if len(p.intervals) == 0 {
 		return
 	}
+	// Two pictures sent close together are as visible as a long gap: a
+	// viewer that shows pictures as they come drops the first of them.
 	var total int64
-	over := 0
+	over, under, shortest := 0, 0, p.intervals[0]
 	for _, us := range p.intervals {
 		total += us
 		if us > 30000 {
 			over++
 		}
+		if us < 10000 {
+			under++
+		}
+		if us < shortest {
+			shortest = us
+		}
 	}
-	fmt.Fprintf(os.Stderr, "%s output: marker_interval_ms n=%d mean=%.3f %s over_30ms=%d clock_resets=%d\n",
-		label, len(p.intervals), float64(total)/float64(len(p.intervals))/1000, spanSummary(p.intervals), over, p.resets)
+	fmt.Fprintf(os.Stderr, "%s output: marker_interval_ms n=%d mean=%.3f %s over_30ms=%d under_10ms=%d min=%.2f clock_resets=%d\n",
+		label, len(p.intervals), float64(total)/float64(len(p.intervals))/1000, spanSummary(p.intervals), over, under,
+		float64(shortest)/1000, p.resets)
 	p.intervals, p.resets = p.intervals[:0], 0
 }
 
