@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -44,6 +45,7 @@ func (c *cameraClock) since(capture uint32) time.Duration {
 type recording struct {
 	pictures []arrival
 	reads    []time.Duration // every non-empty read, for the polling interval
+	sent     []time.Duration // from a timing log: when the sender had written each picture
 }
 
 // loadArrivals parses a recording as frame mode would forward it and keeps
@@ -61,9 +63,16 @@ func loadArrivals(r io.Reader) (recording, error) {
 		rec.pictures = append(rec.pictures, arrival{now, clock.since(p.header.capture), p.kind >= 16 && p.kind <= 21})
 	}
 	buf := make([]byte, chunkSize)
-	if _, err := io.ReadFull(r, buf[:len(magic)]); err != nil || string(buf[:len(magic)]) != magic {
-		return rec, fmt.Errorf("expected FPVRAW1 recording")
+	// A timing log's first line is longer than a recording's: read that
+	// much, and hand back what was past a recording's.
+	n, _ := io.ReadFull(r, buf[:len(timingMagic)])
+	if string(buf[:n]) == timingMagic {
+		return readTimingLog(r)
 	}
+	if n < len(magic) || string(buf[:len(magic)]) != magic {
+		return rec, fmt.Errorf("expected an FPVRAW1 recording or an FPVTIMING1 log")
+	}
+	r = io.MultiReader(strings.NewReader(string(buf[len(magic):n])), r)
 	for {
 		var h [12]byte
 		if _, err := io.ReadFull(r, h[:]); err != nil {
@@ -215,11 +224,19 @@ type timing struct {
 	early               int     // sent before arrival: not possible live
 }
 
+// The median step between camera stamps. A session that skipped pictures
+// (a radio gap, a restart on the next keyframe) has longer steps there, and
+// the mean would read as a slower camera.
 func cameraPeriod(a []arrival) time.Duration {
 	if len(a) < 2 {
 		return 0
 	}
-	return (a[len(a)-1].capture - a[0].capture) / time.Duration(len(a)-1)
+	steps := make([]time.Duration, 0, len(a)-1)
+	for i := 1; i < len(a); i++ {
+		steps = append(steps, a[i].capture-a[i-1].capture)
+	}
+	sort.Slice(steps, func(i, j int) bool { return steps[i] < steps[j] })
+	return steps[len(steps)/2]
 }
 
 func fastestOffset(a []arrival) time.Duration {
@@ -319,6 +336,11 @@ func reportTiming(w io.Writer, rec recording, fps int, limit time.Duration) erro
 	period := cameraPeriod(a)
 	fmt.Fprintf(w, "Recording: %d pictures in %.1f s, camera period %.3f ms (%.2f fps)\n",
 		len(a), (a[len(a)-1].at - a[0].at).Seconds(), ms(period), float64(time.Second)/float64(period))
+	// Pictures the camera made that are not here: lost on the radio, or
+	// passed over while waiting for a keyframe after a loss.
+	if missing := int((a[len(a)-1].capture-a[0].capture+period/2)/period) + 1 - len(a); missing > 0 {
+		fmt.Fprintf(w, "Not forwarded: about %d pictures, by the camera stamps\n", missing)
+	}
 
 	// How often the capture pipe delivered data bounds how precisely any
 	// arrival time is known: a picture waits for the next read.
@@ -379,6 +401,10 @@ func reportTiming(w io.Writer, rec recording, fps int, limit time.Duration) erro
 		recorded[i] = p.at
 	}
 	row("as recorded", recorded)
+	if len(rec.sent) == len(a) {
+		// What the sender did in that session, with its real clock and writes.
+		row("as sent", rec.sent)
+	}
 	row("fixed", planFixed(a, fps))
 	limits := []time.Duration{limit}
 	for _, extra := range []time.Duration{20, 25, 30, 35, 40, 45} {

@@ -205,6 +205,28 @@ func TestPlanCamera(t *testing.T) {
 	}
 }
 
+func TestCameraPeriodIgnoresSkippedPictures(t *testing.T) {
+	const period = 16658 * time.Microsecond
+	var a []arrival
+	for i := 0; i < 200; i++ {
+		capture := time.Duration(i) * period
+		if i >= 100 {
+			capture += 13 * period // a radio gap, then on from the next keyframe
+		}
+		a = append(a, arrival{at: capture, capture: capture})
+	}
+	if got := cameraPeriod(a); got != period {
+		t.Fatalf("period %v", got)
+	}
+	var out bytes.Buffer
+	if err := reportTiming(&out, recording{pictures: a}, 60, 30*msec); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "camera period 16.658 ms") || !strings.Contains(out.String(), "about 13 pictures") {
+		t.Fatalf("report:\n%s", out.String())
+	}
+}
+
 func TestCameraClockWraps(t *testing.T) {
 	var c cameraClock
 	if c.since(0xfffffff0) != 0 || c.since(0xfffffff0+10) != 10*time.Microsecond {

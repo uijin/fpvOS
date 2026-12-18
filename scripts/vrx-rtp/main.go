@@ -177,6 +177,7 @@ func capture(script string, s *stream, seconds int, record bool, paced *replayOu
 			now := time.Now()
 			if start.IsZero() {
 				start = now
+				s.started = start
 				if s.rtp == nil {
 					defer time.AfterFunc(time.Duration(seconds)*time.Second, cancel).Stop()
 				}
@@ -242,6 +243,7 @@ func run() error {
 	record := flag.Bool("record", false, "write timestamped raw probe to stdout")
 	path := flag.String("replay", "", "FPVRAW1 input")
 	finePoll := flag.Bool("fine-poll", false, "read the capture file every 1 ms instead of with cat and usleep")
+	logTiming := flag.Bool("timing-log", false, "write each forwarded picture's timing to stdout while sending to -dest")
 	flag.Parse()
 	if *fps < 1 || *fps > 240 || *seconds < 1 || *seconds > 120 || (*path == "") == (*script == "") {
 		return fmt.Errorf("invalid capture/replay arguments")
@@ -268,6 +270,10 @@ func run() error {
 			return err
 		}
 		return reportTiming(os.Stdout, rec, *fps, time.Duration(*bufferMS)*time.Millisecond)
+	}
+	if *logTiming && (*script == "" || *dest == "" || *record || *mode == "probe") {
+		// stdout is the log: it cannot also carry packets or a recording.
+		return fmt.Errorf("-timing-log requires -capture, -dest and a sending mode, without -record")
 	}
 	var output *replayOutput
 	s := &stream{early: *mode == "slice"}
@@ -302,6 +308,19 @@ func run() error {
 		}
 		s.rtp = rtp
 		fmt.Fprintf(os.Stderr, "RTP/H.265 %s mode at %d fps, waiting for random access picture\n", *mode, *fps)
+		if *logTiming {
+			log := &timingLog{out: os.Stdout}
+			s.onSent = func(p *picture) { log.record(p, time.Since(s.started)) }
+			stop, done := make(chan struct{}), make(chan struct{})
+			go func() { log.every(time.Second, stop); close(done) }()
+			defer func() {
+				close(stop)
+				<-done
+				if log.lost > 0 {
+					fmt.Fprintf(os.Stderr, "Timing log: %d pictures not written\n", log.lost)
+				}
+			}()
+		}
 	default:
 		return fmt.Errorf("unknown mode %q", *mode)
 	}
