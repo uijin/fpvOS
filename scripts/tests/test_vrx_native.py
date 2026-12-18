@@ -364,12 +364,17 @@ class FakeKestrel(threading.Thread):
     numbers. A request is looked for at intervals. One closes the current
     file and sets the name the next write opens, truncating. A radio
     reconnect closes the file too, and the next write appends by name.
+
+    pause: (after, for) seconds from the first dump. The Air Unit is off:
+    no video is read, so nothing happens at all, a request is not looked
+    for, and the link's reconnect has closed the dump by the time it is back.
     """
 
-    def __init__(self, folder, reconnect_after=None):
+    def __init__(self, folder, reconnect_after=None, pause=None):
         super().__init__(daemon=True)
-        self.folder, self.reconnect_after = Path(folder), reconnect_after
+        self.folder, self.reconnect_after, self.pause = Path(folder), reconnect_after, pause
         self.stop, self.created, self.reopened = threading.Event(), 0, 0
+        self.paused = 0
 
     def run(self):
         number = written = 0
@@ -377,6 +382,13 @@ class FakeKestrel(threading.Thread):
         checked = until = first = 0
         while not self.stop.is_set():
             now = time.monotonic()
+            if self.pause and first and not self.paused and now - first >= self.pause[0]:
+                self.stop.wait(self.pause[1])
+                self.paused = 1
+                if dump:
+                    dump.close()
+                    dump = None
+                continue
             if now - checked >= .1:
                 checked = now
                 request = self.folder / "vdump.req"
@@ -414,12 +426,26 @@ class FakeKestrel(threading.Thread):
 class CaptureScript(unittest.TestCase):
     """vrx-hevc.sh against a stand-in for kestrel-gnd: every byte once, in order."""
 
-    def capture(self, follow, reconnect_after=None, seconds=5):
+    def capture(self, follow, reconnect_after=None, seconds=5, pause=None):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             box, shims = tmp / "tmp", tmp / "bin"
             box.mkdir()
             shims.mkdir()
+            # The default reader times its three seconds by /proc/uptime,
+            # which only Linux has: a file kept at the clock stands in.
+            uptime, ticking = tmp / "uptime", threading.Event()
+
+            def tick():
+                while not ticking.is_set():
+                    (tmp / "uptime.next").write_text(f"{time.monotonic():.2f} 0\n")
+                    os.replace(tmp / "uptime.next", uptime)
+                    ticking.wait(.05)
+            tick_once = threading.Thread(target=tick, daemon=True)
+            (tmp / "uptime.next").write_text(f"{time.monotonic():.2f} 0\n")
+            os.replace(tmp / "uptime.next", uptime)
+            tick_once.start()
+            self.addCleanup(ticking.set)
             for name, body in {"pidof": "echo 1", "strings": "echo /tmp/vdump.req", "usleep": "sleep 0.005",
                                "df": "echo 'Filesystem 1K-blocks Used Available'; echo 'tmpfs 1 1 9999999'"}.items():
                 (shims / name).write_text(f"#!/bin/sh\n{body}\n")
@@ -427,12 +453,14 @@ class CaptureScript(unittest.TestCase):
             script = CLI.with_suffix(".sh").read_text()
             self.assertEqual(script.count("cd /tmp\n"), 1)
             script = script.replace("cd /tmp\n", f"cd {shlex.quote(str(box))}\n")
+            self.assertEqual(script.count("/proc/uptime"), 4)
+            script = script.replace("/proc/uptime", shlex.quote(str(uptime)))
             env = dict(os.environ, PATH=f"{shims}{os.pathsep}{os.environ['PATH']}")
             env.pop("VRX_FOLLOW", None)
             if follow:
                 env["VRX_FOLLOW"] = str(tmp / "rtp")
                 vrx["build_sender"](tmp / "rtp", True, host=True)
-            kestrel = FakeKestrel(box, reconnect_after)
+            kestrel = FakeKestrel(box, reconnect_after, pause)
             kestrel.start()
             reader = subprocess.Popen(["sh", "-c", script], env=env, stdout=subprocess.PIPE,
                                       stderr=subprocess.PIPE, start_new_session=True)
@@ -448,9 +476,10 @@ class CaptureScript(unittest.TestCase):
                 kestrel.stop.set()
                 kestrel.join(timeout=5)
             collect.join(timeout=5)
-            errors = reader.stderr.read().decode()
+            errors = self.errors = reader.stderr.read().decode()
             reader.stdout.close()
             reader.stderr.close()
+            ticking.set()
             # The script's own files are gone. kestrel may have written one more.
             self.assertEqual({p.name for p in box.iterdir()} - {"vdump.bin", "vdump.ps"}, set(), errors)
             return bytes(output), kestrel
@@ -469,10 +498,29 @@ class CaptureScript(unittest.TestCase):
         self.assertEqual(kestrel.reopened, 1)
         self.check(output, kestrel, 6)
 
-    @unittest.skipUnless(Path("/proc/uptime").exists(), "the default reader needs /proc/uptime")
     def test_default_reader_across_rotation(self):
         output, kestrel = self.capture(False, seconds=5)
         self.check(output, kestrel, 5)
+        self.assertNotIn("stopped", self.errors)
+
+    # A battery change: the Air Unit is off for longer than the 10 s the
+    # capture used to wait. The session goes on, says so, and loses nothing
+    # either side.
+    def battery_change(self, follow):
+        output, kestrel = self.capture(follow, seconds=17, pause=(1.5, 12))
+        self.assertEqual(kestrel.paused, 1)
+        self.check(output, kestrel, 17 - 12)
+        said = [line for line in self.errors.splitlines() if "Air Unit" in line]
+        self.assertEqual(said, ["Waiting for video from the Air Unit...",
+                                "Video from the Air Unit stopped. Waiting for it to return. Ctrl+C ends the session.",
+                                "Video from the Air Unit is back."], self.errors)
+
+    @unittest.skipUnless(shutil.which("go"), "requires Go")
+    def test_follow_across_a_battery_change(self):
+        self.battery_change(True)
+
+    def test_default_reader_across_a_battery_change(self):
+        self.battery_change(False)
 
 
 class RecordingValidation(unittest.TestCase):

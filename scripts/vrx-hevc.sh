@@ -49,6 +49,20 @@ no_video() {
     done
     exit 1
 }
+# Once video has come, its stopping is not the end: the Air Unit switched
+# off for a battery change, or out of range. kestrel-gnd reconnects by
+# itself and takes the pending request with the first video it reads, so
+# wait with it for as long as it runs.
+stopped=no
+video_stopped() {
+    pidof kestrel-gnd >/dev/null || no_video
+    [ "$stopped" = yes ] || echo 'Video from the Air Unit stopped. Waiting for it to return. Ctrl+C ends the session.' >&2
+    stopped=yes
+}
+video_back() {
+    [ "$stopped" = no ] || echo 'Video from the Air Unit is back.' >&2
+    stopped=no
+}
 echo 'Waiting for video from the Air Unit...' >&2
 first=yes
 while :; do
@@ -60,18 +74,28 @@ while :; do
     tries=0
     limit=2000
     if [ "$first" = no ] && [ -n "${VRX_FOLLOW:-}" ]; then
-        # Keep following the old file until its successor has data.
-        status=0
-        "$VRX_FOLLOW" follow rotated 10000 <&3 || status=$?
-        [ "$status" -ne 3 ] || no_video
+        # Keep following the old file until its successor has data: three
+        # seconds a try (status 3), which is also how long kestrel-gnd lets
+        # video be silent before it acts.
+        while status=0; "$VRX_FOLLOW" follow rotated 3000 <&3 || status=$?; [ "$status" -eq 3 ]; do
+            video_stopped
+        done
         [ "$status" -eq 0 ] || exit 1
     fi
+    read -r uptime rest < /proc/uptime
+    asked_s=${uptime%.*}
     while [ ! -s vdump.bin ] || [ -e vdump.req ]; do
         if [ "$first" = no ]; then cat <&3; fi
         tries=$((tries + 1))
         # The receiver checks vdump.req only on a successful radio read.
         # Give the initial connection another window for a link handshake.
-        if [ "$tries" -eq 2000 ] && [ "$first" = yes ] && [ -e vdump.req ]; then
+        if [ "$first" = no ]; then
+            # A round takes about 10 ms here: look at the clock twice a second.
+            if [ $((tries % 50)) -eq 0 ]; then
+                read -r uptime rest < /proc/uptime
+                [ "${uptime%.*}" -lt $((asked_s + 3)) ] || video_stopped
+            fi
+        elif [ "$tries" -eq 2000 ] && [ -e vdump.req ]; then
             echo 'Capture request still pending. Waiting for the receiver to resume video...' >&2
             limit=4000
         elif [ "$tries" -ge "$limit" ]; then
@@ -79,6 +103,7 @@ while :; do
         fi
         usleep 5000
     done
+    video_back
     if [ "$first" = yes ]; then
         # Cached VPS/SPS/PPS for a viewer joining mid-stream.
         cat vdump.ps
