@@ -222,6 +222,51 @@ func TestSpreadSurvivesAClosedPort(t *testing.T) {
 	}
 }
 
+// As seen on the VRX: a whole keyframe is written to the closed port before
+// the refusal comes back, so every keyframe "succeeds" and the picture after
+// it fails. That is one closed port, not ten, and it must still time out.
+func TestSpreadClosedPortIsOneEpisode(t *testing.T) {
+	clock := time.Unix(100, 0)
+	q := &spreadSender{period: time.Second / 60, limit: 30 * msec, base: clock,
+		out: &replayOutput{out: &packets{}, now: func() time.Time { return clock }, buffer: &pictureBuffer{}}}
+	refused := &os.SyscallError{Syscall: "write", Err: syscall.ECONNREFUSED}
+	picture := func() {
+		q.queue = append(q.queue, spreadPicture{packets: [][]byte{{128, 224}}, ready: clock.Sub(q.base)})
+		if err := q.send(clock, clock.Sub(q.base)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; ; i++ {
+		picture() // the keyframe, into the closed port
+		clock = clock.Add(17 * msec)
+		if !q.closed(refused, clock) {
+			if at := clock.Sub(q.refused); at < spreadRefused || i < 20 {
+				t.Fatalf("gave up after %v and %d keyframes", at, i)
+			}
+			break
+		}
+		if q.refused != time.Unix(100, 0).Add(17*msec) {
+			t.Fatalf("keyframe %d started a new episode", i)
+		}
+		clock = clock.Add(400 * msec)
+		if i > 100 {
+			t.Fatal("a port that never opens never ends the session")
+		}
+	}
+	// Two seconds without a refusal, and it is over.
+	q.refused, q.lastRefused = clock, clock
+	clock = clock.Add(spreadAccepted - msec)
+	picture()
+	if q.refused.IsZero() {
+		t.Fatal("open again too soon")
+	}
+	clock = clock.Add(msec)
+	picture()
+	if !q.refused.IsZero() {
+		t.Fatal("still counted as closed")
+	}
+}
+
 // The live queue, on the real clock: every picture, in order, none early.
 func TestSpreadLive(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())

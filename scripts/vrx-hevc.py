@@ -245,6 +245,10 @@ def receive_hevc(packet, partial):
 RTP_DIR = Path(__file__).resolve().with_name("vrx-rtp")
 # The senders that hold a picture for up to --buffer-ms after it arrives.
 LIMITED = ("paced", "spread")
+# An access unit delimiter. A raw HEVC parser hands a picture to the decoder
+# only when it sees the next one start: this, after a picture's last packet,
+# saves the viewer one frame period.
+PICTURE_END = b"\0\0\0\1\x46\x01\x50"
 
 
 def build_sender(binary, native, host=False):
@@ -468,11 +472,12 @@ def direct_udp(args, viewer=None):
                         gaps += 1
                     previous = seq
                     data = receive_hevc(packet, partial)
+                    if packet[1] & 128:
+                        data += PICTURE_END
+                        frames += 1
                     if data:
                         player.stdin.write(data)
                         player.stdin.flush()
-                    if packet[1] & 128:
-                        frames += 1
                     if last - start >= 5:
                         print(f"UDP {frames/(last-start):.1f} fps, {gaps} sequence gaps", file=sys.stderr)
                         frames = gaps = 0
