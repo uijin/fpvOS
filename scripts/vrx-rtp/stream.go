@@ -135,6 +135,26 @@ type stream struct {
 	resync       bool // discard payload after a corrupt radio header
 	remaining    int  // bytes through the trailer, relative to buf[0]
 	total, sent  int
+	fed          bool  // there has been a read
+	lastAt       int64 // ...at this time
+}
+
+// Video that stops for this long, in microseconds, has stopped: the Air Unit
+// is off for a battery change, or out of range. Shorter than that is the
+// link's own business.
+const silence = 1000000
+
+// resume makes ready for video after a silence. Nothing from before it can
+// be continued: the picture being built goes, and its tail, which turns up
+// when the receiver closes its dump, is not a new picture. What comes first
+// may be what the link queued while it came up - 75 pictures in one read
+// after a battery change on 2026-12-18 - so it is looked at as the start of
+// a session is, and sending starts again at a keyframe.
+func (s *stream) resume() {
+	s.discard()
+	s.keyed, s.resync = false, true
+	s.startup = startupClock{}
+	s.buf, s.next, s.remaining = s.buf[:0], header{}, 0
 }
 
 // The rate the camera says it runs at, once two pictures in a row agree. A
@@ -316,6 +336,10 @@ func (s *stream) skip(n int) {
 // Process as soon as both the declared length and trailer match. Otherwise
 // fall back to Annex B framing, which can wait for the next start code.
 func (s *stream) feed(data []byte, at int64, eof bool) error {
+	if s.fed && at-s.lastAt >= silence {
+		s.resume()
+	}
+	s.fed, s.lastAt = true, at
 	s.buf = append(s.buf, data...)
 	s.startup.inspect(s.buf, at)
 	for {
