@@ -295,7 +295,8 @@ func sendSpread(ctx context.Context, src readSource, s *stream, q *spreadSender,
 				fmt.Fprintf(os.Stderr, "VRX queue: skipped_reads=%d, waiting for random access picture\n", read.seq-next)
 				s.discard()
 				*s = stream{resync: true, rtp: s.rtp, ps: s.ps, stats: s.stats, total: s.total, sent: s.sent,
-					startup: startupClock{done: true}, onSent: s.onSent, started: s.started}
+					startup: startupClock{done: true}, onSent: s.onSent, started: s.started,
+					onRate: s.onRate, fps: s.fps}
 				q.current = nil
 			}
 			next = read.seq + 1

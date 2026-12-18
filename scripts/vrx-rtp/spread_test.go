@@ -76,6 +76,7 @@ func spreadReplay(t *testing.T, sample []byte, fps int, limit time.Duration, log
 		out: &replayOutput{out: out, now: clock, sleep: sleep, buffer: &pictureBuffer{limit: limit}}}
 	s := sender(false, nil)
 	s.rtp.out, s.rtp.fps = q, uint64(fps)
+	s.onRate = func(int) {}
 	if log != nil {
 		s.onSent = q.note
 	}
@@ -167,6 +168,10 @@ func TestSpreadDropsStalePictures(t *testing.T) {
 	want := 7 + len(a) - nextKey
 	if len(out.markers) != want || s.sent >= len(a) || len(q.queue) != 0 {
 		t.Fatalf("sent %d pictures, want %d (7 before the stall, then from picture %d)", len(out.markers), want, nextKey)
+	}
+	// Dropping them rebuilt the stream's state: the camera's rate is kept.
+	if s.fps != 60 || s.onRate == nil {
+		t.Fatalf("after the stall: %d fps, followed %v", s.fps, s.onRate != nil)
 	}
 	for i := 8; i < len(out.markers); i++ {
 		if gap := out.markers[i] - out.markers[i-1]; gap < 10*msec {

@@ -119,15 +119,24 @@ class NativeForward(unittest.TestCase):
                 path.write_bytes(sample(source, fps))
                 frames = decode(source)
                 self.assertEqual(sum(row.startswith(b"0,") for row in frames), 12)
-                for mode in ["frame", "slice", "fixed", "paced", "spread"]:
-                    result = subprocess.run([str(helper), "-mode", mode, "-fps", str(fps),
+                # Each mode at the rate it is told, then at the one it reads
+                # from the sample's own headers (0; a fixed rate is always told).
+                for mode, rate in [(mode, rate) for mode in ["frame", "slice", "fixed", "paced", "spread"]
+                                   for rate in (fps, 0) if rate or mode != "fixed"]:
+                    result = subprocess.run([str(helper), "-mode", mode, "-fps", str(rate),
                                              "-replay", str(path)], capture_output=True, timeout=10)
                     self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(b"Camera: %d fps\n" % fps in result.stderr, rate == 0)
+                    self.assertNotIn(b"Camera says", result.stderr)
                     self.assertIn(b"frames=12 slices=24 numbered=24 multi=12 same-read=0/12", result.stderr)
                     self.assertIn(b"p50=8.33" if fps == 60 else b"p50=5.00", result.stderr)
                     self.assertIn(b"gaps=0 bad=0 dropped=0 sent=12", result.stderr)
                     if mode in ("fixed", "paced", "spread"):
-                        self.assertIn(b"Replay output: marker_interval_ms n=11", result.stderr)
+                        # Sent a picture apart at the camera's rate: at 60 for
+                        # the 100 fps sample, the mean would be over 12 ms.
+                        mean = re.search(rb"Replay output: marker_interval_ms n=11 mean=([0-9.]+)", result.stderr)
+                        self.assertIsNotNone(mean, result.stderr)
+                        self.assertAlmostEqual(float(mean.group(1)), 1000 / fps, delta=1.5)
                     if mode in ("paced", "spread"):
                         self.assertIn(b"Replay buffer: n=12 limit_ms=30", result.stderr)
                     rtp = io.BytesIO(result.stdout)
@@ -142,13 +151,25 @@ class NativeForward(unittest.TestCase):
                         if seq is None:
                             seq, start, stream = current, stamp, ssrc
                         self.assertEqual((version, flags & 127, current, ssrc), (128, 96, seq, stream))
-                        self.assertEqual((stamp-start) & 0xffffffff, count*90000//fps)
+                        # 90 kHz, by the capture stamps sample() wrote: a whole
+                        # number of microseconds apart, across the stamp's wrap.
+                        self.assertEqual((stamp-start) & 0xffffffff, (count*1000000//fps)*9//100)
                         seq = (seq+1) & 65535
                         count += flags >> 7
                         annexb.extend(vrx["receive_hevc"](packet, partial))
                     self.assertFalse(partial)
                     self.assertEqual(count, 12)
                     self.assertEqual(decode(annexb), frames)
+            # Told a rate the camera contradicts, the sender keeps it and says so.
+            result = subprocess.run([str(helper), "-mode", "frame", "-fps", "60", "-replay", str(path)],
+                                    capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(b"Camera says 100 fps: -fps 60 is in use\n", result.stderr)
+            self.assertNotIn(b"Camera: ", result.stderr)
+            for mode in ["fixed", "timing"]:
+                result = subprocess.run([str(helper), "-mode", mode, "-fps", "0", "-replay", str(path)],
+                                        capture_output=True, timeout=10)
+                self.assertEqual((result.returncode, result.stderr), (1, b"%s mode requires -fps\n" % mode.encode()))
 
     @unittest.skipUnless(shutil.which("go"), "requires Go")
     def test_probe_upload_and_replay(self):
@@ -234,8 +255,9 @@ class PacedLive(unittest.TestCase):
 
     def test_recommended(self):
         # The preset is the long command line, argument for argument.
+        # No --fps: the sender reads the rate from the camera's headers.
         args = self.launch("--recommended")
-        self.assertEqual(args[:4], ["-mode", "spread", "-fps", "60"])
+        self.assertEqual(args[:4], ["-mode", "spread", "-fps", "0"])
         self.assertEqual(args[-6:], ["-buffer-ms", "35", "-fine-poll", "-dest", "192.168.3.200:5600", ""])
         self.assertEqual(args, self.launch("--udp", "--spread", "--buffer-ms", "35", "--qgc", "--fine-poll"))
         # Naming what it already implies changes nothing.
@@ -258,9 +280,14 @@ class PacedLive(unittest.TestCase):
 class PacedReplay(unittest.TestCase):
     def test_replay_arguments(self):
         from unittest.mock import patch
-        for mode, limit in [("paced", None), ("paced", 0), ("paced", 10), ("paced", 45),
-                            ("spread", None), ("spread", 35)]:
-            argv = [str(CLI), "--replay", "flight.fpv", f"--{mode}", "--qgc", "--fps", "60"]
+        for mode, limit, fps in [("paced", None, 60), ("paced", 0, 60), ("paced", 10, 60), ("paced", 45, 60),
+                                 ("spread", None, 60), ("spread", 35, 60),
+                                 # Left out, the recording's own headers say the rate (0);
+                                 # a fixed rate has none to read and assumes 60.
+                                 ("paced", 20, None), ("spread", 35, None), ("fixed", None, None)]:
+            argv = [str(CLI), "--replay", "flight.fpv", f"--{mode}", "--qgc"]
+            if fps is not None:
+                argv.extend(["--fps", str(fps)])
             if limit is not None:
                 argv.extend(["--buffer-ms", str(limit)])
             with patch.object(sys, "argv", argv), patch("subprocess.run") as run:
@@ -269,9 +296,10 @@ class PacedReplay(unittest.TestCase):
                     runpy.run_path(str(CLI), run_name="__main__")
                 self.assertEqual(exit_code.exception.code, 0)
                 command = run.call_args.args[0]
+                rate = "60" if fps or mode == "fixed" else "0"
+                buffer = [] if mode == "fixed" else ["-buffer-ms", str(30 if limit is None else limit)]
                 self.assertEqual(command[1:], [
-                    "-replay", "flight.fpv", "-fps", "60", "-mode", mode, "-buffer-ms",
-                    str(30 if limit is None else limit), "-dest", "127.0.0.1:5600"])
+                    "-replay", "flight.fpv", "-fps", rate, "-mode", mode, *buffer, "-dest", "127.0.0.1:5600"])
 
 
     def test_timing_arguments(self):

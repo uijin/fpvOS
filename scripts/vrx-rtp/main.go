@@ -116,7 +116,7 @@ func replayQGC(f io.ReadSeeker, s *stream, output *replayOutput) error {
 		if err != nil {
 			return err
 		}
-		*s = stream{early: s.early, rtp: rtp}
+		*s = stream{early: s.early, rtp: rtp, onRate: s.onRate, fps: s.fps}
 		*output = replayOutput{out: output.out, fps: output.fps, now: output.now, sleep: output.sleep, buffer: output.buffer}
 		if b := output.buffer; b != nil {
 			*b = pictureBuffer{limit: b.limit}
@@ -236,10 +236,26 @@ func capture(script string, s *stream, seconds int, record bool, paced *replayOu
 	return err
 }
 
+// With -fps 0 the sender follows the rate the camera's headers say: every
+// part that times pictures by it. The paced schedule counts from a fixed
+// origin, so it starts again there.
+func followRate(s *stream, paced *replayOutput, spread *spreadSender) func(int) {
+	return func(fps int) {
+		s.rtp.fps = uint64(fps)
+		if spread != nil {
+			spread.period = time.Second / time.Duration(fps)
+		}
+		if paced != nil && paced.fps > 0 && paced.fps != fps {
+			paced.fps, paced.frame = fps, 0
+		}
+		fmt.Fprintf(os.Stderr, "Camera: %d fps\n", fps)
+	}
+}
+
 func run() error {
 	mode := flag.String("mode", "probe", "probe, frame, slice, paced, spread, fixed or timing (the last two replay only)")
 	bufferMS := flag.Int("buffer-ms", 30, "maximum planned hold in paced and spread modes, 0-45 ms; the limit compared in timing mode")
-	fps := flag.Int("fps", 60, "camera fps")
+	fps := flag.Int("fps", 0, "camera fps; 0 follows the rate its headers say (not in fixed or timing mode)")
 	dest := flag.String("dest", "", "RTP target")
 	script := flag.String("capture", "", "VRX capture shell")
 	seconds := flag.Int("seconds", 10, "probe duration")
@@ -248,8 +264,16 @@ func run() error {
 	finePoll := flag.Bool("fine-poll", false, "read the capture file every 1 ms instead of with cat and usleep")
 	logTiming := flag.Bool("timing-log", false, "write each forwarded picture's timing to stdout while sending to -dest")
 	flag.Parse()
-	if *fps < 1 || *fps > 240 || *seconds < 1 || *seconds > 120 || (*path == "") == (*script == "") {
+	if *fps < 0 || *fps > 240 || *seconds < 1 || *seconds > 120 || (*path == "") == (*script == "") {
 		return fmt.Errorf("invalid capture/replay arguments")
+	}
+	if *fps == 0 && (*mode == "fixed" || *mode == "timing") {
+		return fmt.Errorf("%s mode requires -fps", *mode)
+	}
+	// Until the camera says: what a picture lasts before two headers agree.
+	nominal := *fps
+	if nominal == 0 {
+		nominal = 60
 	}
 	timed := *mode == "fixed" || *mode == "paced"
 	if *mode == "fixed" && *path == "" {
@@ -298,7 +322,7 @@ func run() error {
 		if timed || (*path != "" && *dest != "") {
 			output = &replayOutput{out: out, now: time.Now, sleep: time.Sleep}
 			if timed {
-				output.fps = *fps
+				output.fps = nominal
 			}
 			if *mode == "paced" {
 				output.buffer = &pictureBuffer{limit: time.Duration(*bufferMS) * time.Millisecond}
@@ -308,17 +332,28 @@ func run() error {
 		}
 		if *mode == "spread" {
 			limit := time.Duration(*bufferMS) * time.Millisecond
-			spread = &spreadSender{period: time.Second / time.Duration(*fps), limit: limit,
+			spread = &spreadSender{period: time.Second / time.Duration(nominal), limit: limit,
 				out: &replayOutput{out: out, now: time.Now, sleep: time.Sleep, buffer: &pictureBuffer{limit: limit}}}
 			fmt.Fprintf(os.Stderr, "Spread output: maximum planned wait %d ms after picture arrival\n", *bufferMS)
 			output, out = nil, spread
 		}
-		rtp, err := newSender(out, *fps)
+		rtp, err := newSender(out, nominal)
 		if err != nil {
 			return err
 		}
 		s.rtp = rtp
-		fmt.Fprintf(os.Stderr, "RTP/H.265 %s mode at %d fps, waiting for random access picture\n", *mode, *fps)
+		rate := "the camera's rate"
+		if *fps == 0 {
+			s.onRate = followRate(s, output, spread)
+		} else {
+			rate = fmt.Sprintf("%d fps", *fps)
+			s.onRate = func(said int) {
+				if said != *fps {
+					fmt.Fprintf(os.Stderr, "Camera says %d fps: -fps %d is in use\n", said, *fps)
+				}
+			}
+		}
+		fmt.Fprintf(os.Stderr, "RTP/H.265 %s mode at %s, waiting for random access picture\n", *mode, rate)
 		if *logTiming {
 			log := &timingLog{out: os.Stdout}
 			s.onSent = func(p *picture) { log.record(p, time.Since(s.started)) }

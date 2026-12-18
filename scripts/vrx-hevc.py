@@ -263,13 +263,19 @@ def build_sender(binary, native, host=False):
                    cwd=RTP_DIR if native else None, check=True, env=env)
 
 
+def sender_fps(args):
+    """The native senders' -fps: 0 has them follow the rate the camera's headers say."""
+    native = args.sender in ("frame", "slice", *LIMITED)
+    return 0 if native and getattr(args, "auto_fps", False) else args.fps
+
+
 def sender_command(args, port, size):
     if not args.sender and not args.probe:
         return shlex.join(["sh", "-c", udp_script().decode(), "vrx-udp",
                            str(args.fps), str(port), str(size)])
     cmd = ["sh", "-c", (RTP_DIR / "launch.sh").read_text(), "vrx-rtp",
            str(size), str(0 if args.probe else port), "-mode", args.sender or "probe",
-           "-fps", str(args.fps), "-capture", Path(__file__).with_suffix(".sh").read_text()]
+           "-fps", str(sender_fps(args)), "-capture", Path(__file__).with_suffix(".sh").read_text()]
     if args.sender in LIMITED:
         cmd.extend(["-buffer-ms", str(args.buffer_ms)])
     if args.fine_poll:
@@ -354,7 +360,7 @@ def replay_capture(args):
             # Compare send schedules on the recorded arrival times. No video is sent.
             return subprocess.run([str(binary), "-replay", str(args.replay), "-fps", str(args.fps),
                                    "-mode", "timing", "-buffer-ms", str(args.buffer_ms)]).returncode
-        cmd = [str(binary), "-replay", str(args.replay), "-fps", str(args.fps),
+        cmd = [str(binary), "-replay", str(args.replay), "-fps", str(sender_fps(args)),
                "-mode", args.sender or "probe"]
         if args.sender in LIMITED:
             cmd.extend(["-buffer-ms", str(args.buffer_ms)])
@@ -403,7 +409,8 @@ def direct_udp(args, viewer=None):
     if not 1 <= args.fps <= 240:
         raise ValueError("Expected 1 to 240 fps")
     if args.sender in LIMITED:
-        print(f"Building VRX sender on Mac (ARM64, {args.fps} fps, {args.buffer_ms} ms limit)...",
+        rate = f"{sender_fps(args)} fps" if sender_fps(args) else "the camera's rate"
+        print(f"Building VRX sender on Mac (ARM64, {rate}, {args.buffer_ms} ms limit)...",
               file=sys.stderr, flush=True)
     with tempfile.TemporaryDirectory(prefix="vrx-udp-") as tmp:
         binary = Path(tmp) / "strip"
@@ -610,7 +617,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default="root@192.168.3.1", help="SSH destination")
     parser.add_argument("--udp", action="store_true", help="send RTP directly from VRX to --live/--check (5601) or --qgc (5600)")
-    parser.add_argument("--fps", type=int, default=60, help="camera frame rate (default 60)")
+    parser.add_argument("--fps", type=int,
+                        help="camera frame rate. Default: --native, --slice, --paced and --spread follow "
+                             "the rate the camera's own headers say; everything else assumes 60")
     sender = parser.add_mutually_exclusive_group()
     sender.add_argument("--native", dest="sender", action="store_const", const="frame",
                         help="native RTP sender, wait for complete pictures")
@@ -661,6 +670,11 @@ if __name__ == "__main__":
         args.sender = args.sender or RECOMMENDED_SENDER
         if args.buffer_ms is None and args.sender in LIMITED:
             args.buffer_ms = RECOMMENDED_BUFFER_MS
+    # Left out, the native senders read the rate from the stream. The Mac's
+    # own players and the other modes still need a number.
+    args.auto_fps = args.fps is None
+    if args.auto_fps:
+        args.fps = 60
     if args.timing and (not args.replay or args.sender or args.udp):
         parser.error("--timing requires --replay alone")
     if args.timing_log and (args.replay or args.probe or not (args.udp and args.sender)):
