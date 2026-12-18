@@ -30,29 +30,39 @@ python3 scripts/vrx-hevc.py --udp --qgc --fps 100
 python3 scripts/vrx-hevc.py --udp --check --fps 100
 ```
 
-Match `--fps` to the actual source rate (100 for Ascent 720p100, even though
-its stored mode code is 120). The default is 60. For QGroundControl, select
+For these FFmpeg commands, match `--fps` to the actual source rate (100 for
+Ascent 720p100, even though its stored mode code is 120). The default is 60.
+For QGroundControl, select
 **UDP h.265 Video Stream** on **0.0.0.0:5600**.
 
-The commands above use the original FFmpeg path. The experimental Go 1.20+
-senders share the capture script and run without FFmpeg on the VRX. Choose
-`--native` to send each complete picture immediately, `--slice` for early
-slice forwarding or `--paced` to smooth bursts of complete pictures.
+The commands above use the original FFmpeg path. The Go 1.20+ senders share
+the capture script and run without FFmpeg on the VRX: `--native` sends each
+complete picture immediately, `--slice` forwards slices early, and `--paced`
+and `--spread` hold complete pictures briefly to smooth their bursts.
 
-For a 720p60 source, open QGroundControl first, close any WebRTC viewing
-tabs and stop other captures. Then run the following command on the Mac.
+For QGroundControl the setup that flight testing settled on is one option.
+Open QGroundControl first, close any WebRTC viewing tabs, then run
 
 ```sh
-python3 scripts/vrx-hevc.py --udp --paced --qgc --fps 60
+python3 scripts/vrx-hevc.py --recommended
 ```
 
-The VRX sends HEVC directly to UDP 5600 over USB. The sender targets one
-picture every 16.67 ms with up to 30 ms of planned wait after each picture
-arrives. Adjust this limit with `--buffer-ms` (0–45) in paced mode.
-The terminal reports actual wait and RTP marker intervals every five seconds.
-Scheduling delays can exceed the limit. Measuring end-to-end latency requires
-timing the display separately. See the [test procedure](VRX-SLICE.zh-TW.md)
-for recording and replay.
+It stands for `--udp --spread --buffer-ms 35 --qgc --fine-poll`. The VRX
+sends HEVC directly to UDP 5600 over USB and holds each complete picture for
+up to 35 ms, so that a keyframe arriving late does not show as a stutter.
+A sender or `--buffer-ms` (0–45) named beside it replaces that part:
+`--recommended --native` for the lowest latency, `--recommended --buffer-ms 45`
+for a weak link.
+
+These senders read the frame rate from the stream, so they need no `--fps`
+and follow a change of camera mode. A session also survives a battery change:
+when the Air Unit goes off the sender waits, says so, and carries on from the
+next keyframe when video returns. The terminal reports actual wait and RTP
+marker intervals every five seconds. Scheduling delays can exceed the limit.
+With a 720p60 camera the delay from camera to screen measured about 119 ms
+this way and 86 ms with `--native`. The messages, the statistics and the
+measurements behind these choices are in the
+[notes on the experiments](VRX-SLICE.zh-TW.md).
 
 By default the Mac cross-compiles `scripts/vrx-strip.go` for ARM64 Linux
 and transfers it over SSH to a private temporary directory on the VRX.
@@ -169,12 +179,13 @@ block the receiver on a pipe. The Mac removes AR8030 metadata, keeps the
 HEVC parameter sets and waits for a random-access picture before playback.
 
 - Use one viewer at a time. Avoid running another video dump concurrently.
-  The script refuses to overwrite existing capture files. If a previous
-  session ended abruptly, check for an active capture before clearing stale
-  files or rebooting the receiver.
+  The script refuses to overwrite existing capture files. A capture that was
+  killed outright leaves its lock behind: the next one clears it once the
+  process named in it is gone, and refuses while it is still running.
 - If there is no video, check that the Air Unit is linked and sending normal
   whole pictures with periodic keyframes. Independent strip streams are
   unsupported. Check the receiver log in `/tmp/kestrel-gnd.log`.
 - A short probe can produce a frame-rate estimation warning. The supplied
-  camera rate is used. If the camera changes mode or the link drops,
-  close the player and reconnect.
+  camera rate is used. With the FFmpeg and SSH paths, close the player and
+  reconnect if the camera changes mode or the link drops. The Go senders
+  follow a change of mode and wait for video to return.
