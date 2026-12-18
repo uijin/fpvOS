@@ -17,8 +17,9 @@ var trailer = []byte{0xee, 0x29, 0x55, 0x9f}
 type header struct {
 	valid   bool
 	id      uint16
-	capture uint32
-	flags   byte // low five bits index, 0x20 more, 0x40 last, neither unspecified
+	capture uint32 // the air unit's clock when the picture was taken, microseconds
+	flags   byte   // low five bits index, 0x20 more, 0x40 last, neither unspecified
+	fps     byte   // the rate the camera says it runs at
 }
 
 func validHeader(n []byte) bool {
@@ -83,7 +84,7 @@ func (c *startupClock) inspect(data []byte, at int64) {
 
 func parseHeader(n []byte) header {
 	le := binary.LittleEndian
-	return header{true, le.Uint16(n[12:]), le.Uint32(n[18:]), n[32]}
+	return header{valid: true, id: le.Uint16(n[12:]), capture: le.Uint32(n[18:]), flags: n[32], fps: n[9]}
 }
 
 // A burst ends when two consecutive picture intervals take at least half
@@ -120,6 +121,9 @@ type picture struct {
 type stream struct {
 	rtp          *rtpSender     // nil when only collecting statistics
 	onSent       func(*picture) // optional observer of each forwarded picture
+	onRate       func(fps int)  // optional: the camera's rate, when first known and when it changes
+	fps          int            // that rate, 0 until two pictures have said it
+	rateSaid     byte           // what the previous picture's header said
 	started      time.Time      // live: the first read, which 'at' counts from
 	early, keyed bool
 	stats        stats
@@ -131,6 +135,23 @@ type stream struct {
 	resync       bool // discard payload after a corrupt radio header
 	remaining    int  // bytes through the trailer, relative to buf[0]
 	total, sent  int
+}
+
+// The rate the camera says it runs at, once two pictures in a row agree. A
+// header's checksum is one byte: a damaged one that passes it by chance must
+// not retime the stream.
+func (s *stream) noteRate(h header) {
+	if !h.valid || h.fps == 0 || h.fps > 240 {
+		return
+	}
+	agreed := h.fps == s.rateSaid
+	s.rateSaid = h.fps
+	if agreed && int(h.fps) != s.fps {
+		s.fps = int(h.fps)
+		if s.onRate != nil {
+			s.onRate(s.fps)
+		}
+	}
 }
 
 func (s *stream) discard() {
@@ -213,6 +234,7 @@ func (s *stream) beginNAL(nal []byte, at int64) error {
 		if err := s.finish(); err != nil {
 			return err
 		}
+		s.noteRate(h)
 		// A discontinuity can lose a reference even if the next P picture
 		// has every slice. Resume only on a new random access picture.
 		if h.valid && prev.valid && h.id-prev.id != 1 {
@@ -239,7 +261,7 @@ func (s *stream) beginNAL(nal []byte, at int64) error {
 		p.numbered++
 	}
 	if p.count == 0 && p.send {
-		s.rtp.begin()
+		s.rtp.begin(h)
 		if kind >= 16 && kind <= 21 {
 			for _, ps := range s.ps {
 				if len(ps) == 0 {

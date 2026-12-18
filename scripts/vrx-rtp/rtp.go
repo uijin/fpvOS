@@ -9,12 +9,18 @@ import (
 
 const packetSize = 1200
 
+// A picture's timestamp moves on by more than this only if the camera's clock
+// is wrong: one nominal picture is counted instead.
+const maxCaptureStep = 10 * 1000000 // microseconds
+
 type rtpSender struct {
 	out               io.Writer // one synchronous Write per datagram
 	ssrc, base, stamp uint32
 	seq               uint16
-	frame             uint64
-	fps               uint64
+	fps               uint64 // nominal: a picture's length where the camera's clock cannot say
+	media             uint64 // video before the current picture, in hundredths of a 90 kHz tick
+	capture           uint32 // the previous picture's capture stamp
+	stamped, begun    bool   // it had one; there was a previous picture
 	packet            [packetSize]byte
 	pending           int
 }
@@ -29,9 +35,24 @@ func newSender(out io.Writer, fps int) (*rtpSender, error) {
 		base: be.Uint32(seed[4:]), seq: be.Uint16(seed[8:])}, nil
 }
 
-func (s *rtpSender) begin() {
-	s.stamp = s.base + uint32(s.frame*90000/s.fps)
-	s.frame++
+// A new picture. Its timestamp follows the camera's own clock: a picture the
+// radio lost leaves its gap, and a camera that runs a little off its nominal
+// rate (60.03 for 60) does not drift from its pictures. The stamp is 32 bits
+// of microseconds and wraps every 71.6 minutes, which the subtraction spans.
+// Without a usable stamp - none, a step back (the air unit started again) or
+// an implausible one - the picture counts as one nominal period.
+func (s *rtpSender) begin(h header) {
+	if s.begun {
+		// A microsecond is nine hundredths of a tick, so the common rates'
+		// nominal periods are whole numbers here.
+		step := 9000000 / s.fps
+		if d := h.capture - s.capture; h.valid && s.stamped && d > 0 && d <= maxCaptureStep {
+			step = uint64(d) * 9
+		}
+		s.media += step
+	}
+	s.begun, s.capture, s.stamped = true, h.capture, h.valid
+	s.stamp = s.base + uint32(s.media/100)
 }
 
 func (s *rtpSender) flush(marker bool) error {

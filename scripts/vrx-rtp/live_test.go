@@ -71,6 +71,8 @@ func TestLiveResyncAfterGap(t *testing.T) {
 		now: func() time.Time { return now }, sleep: func(d time.Duration) { now = now.Add(d) }}
 	s := sender(false, &got)
 	s.rtp.out = out
+	var rates []int
+	s.onRate = func(fps int) { rates = append(rates, fps) }
 	reads := make(chan liveRead, 6)
 	reads <- liveRead{0, now.Add(-200 * time.Millisecond), radioPacket(0, 0x40, irap)}
 	reads <- liveRead{1, now, radioPacket(1, 0x40, irap)}
@@ -87,6 +89,11 @@ func TestLiveResyncAfterGap(t *testing.T) {
 	}
 	if s.sent != 3 || len(got) != 3 || s.stats.dropped != 1 || out.inPicture {
 		t.Fatalf("sent=%d packets=%d dropped=%d", s.sent, len(got), s.stats.dropped)
+	}
+	// The camera's rate, said once before the gap, is still known and still
+	// followed after it.
+	if len(rates) != 1 || rates[0] != 60 || s.fps != 60 || s.onRate == nil {
+		t.Fatalf("rates announced %v, in use %d, followed %v", rates, s.fps, s.onRate != nil)
 	}
 	for i, nal := range [][]byte{irap, irap, delta} {
 		if !bytes.Equal(got[i][12:], nal) || got[i][1] != 224 || got[i][3] != byte(255+i) {

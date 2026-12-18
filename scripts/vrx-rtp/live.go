@@ -95,7 +95,8 @@ func sendLive(ctx context.Context, reads <-chan liveRead, s *stream, output *rep
 				// Require a fresh header before accepting video again.
 				s.discard()
 				*s = stream{resync: true, rtp: s.rtp, ps: s.ps, stats: s.stats, total: s.total, sent: s.sent,
-					startup: startupClock{done: true}, onSent: s.onSent, started: s.started}
+					startup: startupClock{done: true}, onSent: s.onSent, started: s.started,
+					onRate: s.onRate, fps: s.fps}
 				output.frame = 0
 			}
 			next = read.seq + 1
