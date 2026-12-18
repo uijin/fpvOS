@@ -126,7 +126,7 @@ func replayQGC(f io.ReadSeeker, s *stream, output *replayOutput) error {
 
 // The Mac keeps stdin open until playback stops. Use a separate process group
 // so a stop also interrupts cat/usleep and runs the capture script's EXIT trap.
-func capture(script string, s *stream, seconds int, record bool, paced *replayOutput, finePoll bool) error {
+func capture(script string, s *stream, seconds int, record bool, paced *replayOutput, spread *spreadSender, finePoll bool) error {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "sh", "-c", script)
@@ -152,6 +152,9 @@ func capture(script string, s *stream, seconds int, record bool, paced *replayOu
 	}
 	defer func() { cancel(); cmd.Wait() }()
 	go func() { _, _ = io.Copy(io.Discard, os.Stdin); cancel() }()
+	if spread != nil {
+		return captureSpread(ctx, r, s, spread)
+	}
 	if paced != nil {
 		return capturePaced(ctx, r, s, paced)
 	}
@@ -234,8 +237,8 @@ func capture(script string, s *stream, seconds int, record bool, paced *replayOu
 }
 
 func run() error {
-	mode := flag.String("mode", "probe", "probe, frame, slice, paced, fixed or timing (the last two replay only)")
-	bufferMS := flag.Int("buffer-ms", 30, "maximum planned hold in paced mode, 0-45 ms; the limit compared in timing mode")
+	mode := flag.String("mode", "probe", "probe, frame, slice, paced, spread, fixed or timing (the last two replay only)")
+	bufferMS := flag.Int("buffer-ms", 30, "maximum planned hold in paced and spread modes, 0-45 ms; the limit compared in timing mode")
 	fps := flag.Int("fps", 60, "camera fps")
 	dest := flag.String("dest", "", "RTP target")
 	script := flag.String("capture", "", "VRX capture shell")
@@ -252,8 +255,8 @@ func run() error {
 	if *mode == "fixed" && *path == "" {
 		return fmt.Errorf("%s mode requires -replay", *mode)
 	}
-	if *mode == "paced" && (*bufferMS < 0 || *bufferMS > 45) {
-		return fmt.Errorf("paced mode requires -buffer-ms between 0 and 45")
+	if (*mode == "paced" || *mode == "spread") && (*bufferMS < 0 || *bufferMS > 45) {
+		return fmt.Errorf("%s mode requires -buffer-ms between 0 and 45", *mode)
 	}
 	if *mode == "timing" {
 		// Compare send schedules on a recording. Nothing is sent.
@@ -276,10 +279,11 @@ func run() error {
 		return fmt.Errorf("-timing-log requires -capture, -dest and a sending mode, without -record")
 	}
 	var output *replayOutput
+	var spread *spreadSender
 	s := &stream{early: *mode == "slice"}
 	switch *mode {
 	case "probe":
-	case "frame", "slice", "fixed", "paced":
+	case "frame", "slice", "fixed", "paced", "spread":
 		var out io.Writer = packetPipe{os.Stdout}
 		if *dest != "" {
 			conn, err := net.Dial("udp4", *dest)
@@ -302,6 +306,13 @@ func run() error {
 			}
 			out = output
 		}
+		if *mode == "spread" {
+			limit := time.Duration(*bufferMS) * time.Millisecond
+			spread = &spreadSender{period: time.Second / time.Duration(*fps), limit: limit,
+				out: &replayOutput{out: out, now: time.Now, sleep: time.Sleep, buffer: &pictureBuffer{limit: limit}}}
+			fmt.Fprintf(os.Stderr, "Spread output: maximum planned wait %d ms after picture arrival\n", *bufferMS)
+			output, out = nil, spread
+		}
 		rtp, err := newSender(out, *fps)
 		if err != nil {
 			return err
@@ -311,6 +322,10 @@ func run() error {
 		if *logTiming {
 			log := &timingLog{out: os.Stdout}
 			s.onSent = func(p *picture) { log.record(p, time.Since(s.started)) }
+			if spread != nil {
+				// Queued now, sent later: the sender logs it then.
+				spread.log, s.onSent = log, spread.note
+			}
 			stop, done := make(chan struct{}), make(chan struct{})
 			go func() { log.every(time.Second, stop); close(done) }()
 			defer func() {
@@ -330,7 +345,12 @@ func run() error {
 			return err
 		}
 		defer f.Close()
-		if *dest == "127.0.0.1:5600" && output != nil {
+		if spread != nil {
+			var src *replaySource
+			if src, err = newReplaySource(bufio.NewReaderSize(f, 1<<20), time.Now, time.Sleep); err == nil {
+				err = sendSpread(context.Background(), src, s, spread, true, "Replay")
+			}
+		} else if *dest == "127.0.0.1:5600" && output != nil {
 			err = replayQGC(f, s, output)
 		} else {
 			err = replay(f, s, output)
@@ -341,7 +361,7 @@ func run() error {
 		if err != nil {
 			return err
 		}
-	} else if err := capture(*script, s, *seconds, *record, output, *finePoll); err != nil {
+	} else if err := capture(*script, s, *seconds, *record, output, spread, *finePoll); err != nil {
 		return err
 	}
 	if s.total == 0 {

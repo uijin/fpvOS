@@ -75,6 +75,8 @@ class NativeForward(unittest.TestCase):
                      "--paced --udp --qgc --fps 0", "--paced --replay none --fixed --check",
                      "--paced --replay none --probe", "--paced --replay none --check --buffer-ms -1",
                      "--paced --replay none --qgc --buffer-ms 46", "--native --replay none --qgc --buffer-ms 30",
+                     "--spread --qgc", "--spread --udp --replay none --qgc", "--spread --udp --qgc --buffer-ms 46",
+                     "--spread --paced --udp --qgc",
                      "--probe --seconds 0", "--replay none --check", "--record none --qgc",
                      "--fine-poll --qgc", "--fine-poll --udp --qgc", "--fine-poll --replay none --probe",
                      "--timing-log x --udp --qgc", "--timing-log x --probe",
@@ -85,7 +87,7 @@ class NativeForward(unittest.TestCase):
                                            capture_output=True).returncode, 2)
 
     def test_shell(self):
-        for mode in ["frame", "slice", "paced", None]:
+        for mode in ["frame", "slice", "paced", "spread", None]:
             args = argparse.Namespace(sender=mode, probe=not mode, record=True, seconds=10, fps=60, buffer_ms=20,
                                       fine_poll=mode == "slice", timing_log=Path("x") if mode == "paced" else None)
             cmd = shlex.split(vrx["sender_command"](args, 5600, 12345))
@@ -94,8 +96,8 @@ class NativeForward(unittest.TestCase):
             self.assertEqual(cmd[4:6], ["12345", "5600" if mode else "0"])
             self.assertEqual(cmd[cmd.index("-mode")+1], mode or "probe")
             self.assertEqual(cmd[cmd.index("-capture")+1], CLI.with_suffix(".sh").read_text())
-            self.assertEqual("-buffer-ms" in cmd, mode == "paced")
-            if mode == "paced":
+            self.assertEqual("-buffer-ms" in cmd, mode in ("paced", "spread"))
+            if mode in ("paced", "spread"):
                 self.assertEqual(cmd[cmd.index("-buffer-ms")+1], "20")
             self.assertNotIn("ffmpeg", cmd[2])
             subprocess.run(["sh", "-n", "-c", cmd[2]], check=True)
@@ -113,16 +115,16 @@ class NativeForward(unittest.TestCase):
                 path.write_bytes(sample(source, fps))
                 frames = decode(source)
                 self.assertEqual(sum(row.startswith(b"0,") for row in frames), 12)
-                for mode in ["frame", "slice", "fixed", "paced"]:
+                for mode in ["frame", "slice", "fixed", "paced", "spread"]:
                     result = subprocess.run([str(helper), "-mode", mode, "-fps", str(fps),
                                              "-replay", str(path)], capture_output=True, timeout=10)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertIn(b"frames=12 slices=24 numbered=24 multi=12 same-read=0/12", result.stderr)
                     self.assertIn(b"p50=8.33" if fps == 60 else b"p50=5.00", result.stderr)
                     self.assertIn(b"gaps=0 bad=0 dropped=0 sent=12", result.stderr)
-                    if mode in ("fixed", "paced"):
+                    if mode in ("fixed", "paced", "spread"):
                         self.assertIn(b"Replay output: marker_interval_ms n=11", result.stderr)
-                    if mode == "paced":
+                    if mode in ("paced", "spread"):
                         self.assertIn(b"Replay buffer: n=12 limit_ms=30", result.stderr)
                     rtp = io.BytesIO(result.stdout)
                     partial, annexb = bytearray(), bytearray()
@@ -226,8 +228,9 @@ class PacedLive(unittest.TestCase):
 class PacedReplay(unittest.TestCase):
     def test_replay_arguments(self):
         from unittest.mock import patch
-        for limit in [None, 0, 10, 45]:
-            argv = [str(CLI), "--replay", "flight.fpv", "--paced", "--qgc", "--fps", "60"]
+        for mode, limit in [("paced", None), ("paced", 0), ("paced", 10), ("paced", 45),
+                            ("spread", None), ("spread", 35)]:
+            argv = [str(CLI), "--replay", "flight.fpv", f"--{mode}", "--qgc", "--fps", "60"]
             if limit is not None:
                 argv.extend(["--buffer-ms", str(limit)])
             with patch.object(sys, "argv", argv), patch("subprocess.run") as run:
@@ -237,7 +240,7 @@ class PacedReplay(unittest.TestCase):
                 self.assertEqual(exit_code.exception.code, 0)
                 command = run.call_args.args[0]
                 self.assertEqual(command[1:], [
-                    "-replay", "flight.fpv", "-fps", "60", "-mode", "paced", "-buffer-ms",
+                    "-replay", "flight.fpv", "-fps", "60", "-mode", mode, "-buffer-ms",
                     str(30 if limit is None else limit), "-dest", "127.0.0.1:5600"])
 
 

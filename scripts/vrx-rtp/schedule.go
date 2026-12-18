@@ -135,21 +135,15 @@ func planPaced(a []arrival, fps int, limit time.Duration) []time.Duration {
 // fit, evenly spaced, before the newest one reaches its limit.
 func planSpread(a []arrival, fps int, limit time.Duration) []time.Duration {
 	period := time.Second / time.Duration(fps)
+	arrived := make([]time.Duration, len(a))
+	for i, p := range a {
+		arrived[i] = p.at
+	}
 	due := make([]time.Duration, len(a))
 	var prev time.Duration
-	for i, p := range a {
-		if i == 0 {
-			due[0], prev = p.at, p.at
-			continue
-		}
-		now := maxDuration(prev, p.at)
-		d := maxDuration(now, minDuration(prev+period, p.at+limit))
-		for j := i + 1; j < len(a) && a[j].at <= d; j++ {
-			now = maxDuration(now, a[j].at)
-			slot := (a[j].at + limit - prev) / time.Duration(j-i+1)
-			d = maxDuration(now, minDuration(d, prev+slot))
-		}
-		due[i], prev = d, d
+	for i := range a {
+		prev = spreadDue(prev, i == 0, arrived[i:], period, limit)
+		due[i] = prev
 	}
 	return due
 }

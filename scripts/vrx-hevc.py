@@ -243,6 +243,8 @@ def receive_hevc(packet, partial):
 
 
 RTP_DIR = Path(__file__).resolve().with_name("vrx-rtp")
+# The senders that hold a picture for up to --buffer-ms after it arrives.
+LIMITED = ("paced", "spread")
 
 
 def build_sender(binary, native, host=False):
@@ -261,7 +263,7 @@ def sender_command(args, port, size):
     cmd = ["sh", "-c", (RTP_DIR / "launch.sh").read_text(), "vrx-rtp",
            str(size), str(0 if args.probe else port), "-mode", args.sender or "probe",
            "-fps", str(args.fps), "-capture", Path(__file__).with_suffix(".sh").read_text()]
-    if args.sender == "paced":
+    if args.sender in LIMITED:
         cmd.extend(["-buffer-ms", str(args.buffer_ms)])
     if args.fine_poll:
         cmd.append("-fine-poll")
@@ -347,7 +349,7 @@ def replay_capture(args):
                                    "-mode", "timing", "-buffer-ms", str(args.buffer_ms)]).returncode
         cmd = [str(binary), "-replay", str(args.replay), "-fps", str(args.fps),
                "-mode", args.sender or "probe"]
-        if args.sender == "paced":
+        if args.sender in LIMITED:
             cmd.extend(["-buffer-ms", str(args.buffer_ms)])
         if args.qgc:
             cmd.extend(["-dest", "127.0.0.1:5600"])
@@ -393,7 +395,7 @@ def save_timing_log(output, path):
 def direct_udp(args, viewer=None):
     if not 1 <= args.fps <= 240:
         raise ValueError("Expected 1 to 240 fps")
-    if args.sender == "paced":
+    if args.sender in LIMITED:
         print(f"Building VRX sender on Mac (ARM64, {args.fps} fps, {args.buffer_ms} ms limit)...",
               file=sys.stderr, flush=True)
     with tempfile.TemporaryDirectory(prefix="vrx-udp-") as tmp:
@@ -423,7 +425,7 @@ def direct_udp(args, viewer=None):
             # Publish only after the transfer succeeds. A failed SSH session
             # must not leave an empty file that blocks retrying the command.
             output = stack.enter_context(tempfile.NamedTemporaryFile(dir=saved.parent))
-        if args.sender == "paced":
+        if args.sender in LIMITED:
             print(f"Connecting to {args.host} via SSH to upload the sender (UDP {port})...",
                   file=sys.stderr, flush=True)
         with subprocess.Popen(ssh, stdin=subprocess.PIPE, stdout=output) as control:
@@ -612,6 +614,9 @@ if __name__ == "__main__":
     sender.add_argument("--paced", dest="sender", action="store_const", const="paced",
                         help="pace whole pictures on the VRX (--udp) or Mac (--replay) "
                              "with a maximum planned wait of --buffer-ms")
+    sender.add_argument("--spread", dest="sender", action="store_const", const="spread",
+                        help="as --paced, but pictures that arrive while one waits share the time left, "
+                             "so none are sent together")
     parser.add_argument("--record", type=Path, help="save a timestamped --probe sample on the Mac "
                         "(over 10 seconds streams via USB/SSH during capture)")
     parser.add_argument("--seconds", type=int, help="probe for 1-120 seconds (default 10)")
@@ -623,7 +628,7 @@ if __name__ == "__main__":
                         help="experimental: the native sender or --probe reads the VRX capture file "
                              "every 1 ms, instead of about every 10 ms with cat and usleep")
     parser.add_argument("--buffer-ms", type=int,
-                        help="maximum wait for --paced (0-45 ms, default 30), "
+                        help="maximum wait for --paced and --spread (0-45 ms, default 30), "
                              "or SSH QGC pacing delay (0-200 ms, default 25)")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--probe", action="store_true", help="measure slice timing without forwarding video")
@@ -641,26 +646,26 @@ if __name__ == "__main__":
         parser.error("--timing-log requires --udp with --native, --slice or --paced")
     if args.fine_poll and (args.replay or not (args.probe or (args.udp and args.sender))):
         parser.error("--fine-poll requires --probe, or --udp with --native, --slice or --paced")
-    if args.sender in ("fixed", "paced"):
+    if args.sender == "fixed" or args.sender in LIMITED:
         if args.sender == "fixed" and (not args.replay or args.udp):
             parser.error("--fixed requires --replay without --udp")
-        if args.sender == "paced" and bool(args.replay) == args.udp:
-            parser.error("--paced requires exactly one of --udp or --replay")
+        if args.sender in LIMITED and bool(args.replay) == args.udp:
+            parser.error(f"--{args.sender} requires exactly one of --udp or --replay")
         if not 1 <= args.fps <= 240:
             parser.error(f"--{args.sender} requires --fps between 1 and 240")
     if args.buffer_ms is None:
-        args.buffer_ms = 30 if args.sender == "paced" or args.timing else 25
+        args.buffer_ms = 30 if args.sender in LIMITED or args.timing else 25
     elif args.timing:
         if not 0 <= args.buffer_ms <= 100:
             parser.error("--timing requires --buffer-ms between 0 and 100")
-    elif (args.replay or args.udp) and args.sender != "paced":
-        parser.error("--buffer-ms with --udp or --replay requires --paced")
-    if args.sender == "paced" and not 0 <= args.buffer_ms <= 45:
-        parser.error("--paced requires --buffer-ms between 0 and 45")
+    elif (args.replay or args.udp) and args.sender not in LIMITED:
+        parser.error("--buffer-ms with --udp or --replay requires --paced or --spread")
+    if args.sender in LIMITED and not 0 <= args.buffer_ms <= 45:
+        parser.error(f"--{args.sender} requires --buffer-ms between 0 and 45")
     if args.replay and not (args.probe or args.qgc or args.check or args.timing):
         parser.error("--replay needs --probe, --qgc, --check or --timing")
     if args.replay and not args.probe and not args.timing and not args.sender:
-        parser.error("--replay playback needs --native, --slice, --fixed or --paced")
+        parser.error("--replay playback needs --native, --slice, --fixed, --paced or --spread")
     if args.sender and (not (args.udp or args.replay) or not (args.qgc or args.live or args.check)):
         parser.error("select --udp or --replay and a supported playback mode")
     if (args.record or args.seconds is not None) and (not args.probe or args.replay):
