@@ -26,6 +26,7 @@ python3 scripts/vrx-hevc.py --recommended
 | 最低延遲，關鍵幀處會頓一下 | `--recommended --native` |
 | 邊飛邊記錄每一幀的時間，供事後分析 | `--recommended --timing-log out/名稱.timing` |
 | 事後用那份記錄比較各種等待上限 | `--replay out/名稱.timing --timing --buffer-ms 35` |
+| 在影像上疊加 fpvOS 的 HUD（實驗，播放器要用 UVC_Viewer） | `--recommended --osd`，見[在 Mac 上疊加 fpvOS 的 HUD](#在-mac-上疊加-fpvos-的-hud--osd實驗) |
 
 記錄檔已存在時指令會拒絕執行，每次要換檔名。
 
@@ -40,6 +41,8 @@ python3 scripts/vrx-hevc.py --recommended
 | `Clearing what a capture that ended abnormally ... left in /tmp` | 上一次轉送被強制結束，它留在 VRX 上的鎖和檔案已清掉 |
 | `Another capture is running on the receiver (process N)` | VRX 上已有另一個轉送在執行，這次不會啟動 |
 | `No video: ...` 和幾行 kestrel 日誌 | 啟動後二、三十秒都沒有影像。確認 Air Unit 已通電並連上 |
+| `VRX OSD: 50 pictures (8 unchanged) of 1920x1080, 156 kB/s, reading 23% of the plane in 24.9 ms mean ...` | 只有加了 `--osd` 才有，每 5 秒一行：送出幾張 HUD、其中幾張沒有變化、資料量，以及每張讀了顯示圖層的多少、花了多久 |
+| `VRX OSD: no viewer at 192.168.3.200:5602 yet. Trying every second...` | Mac 上沒有程式在收 HUD。影像轉送不受影響 |
 
 ### 每 5 秒的統計怎麼看
 
@@ -360,6 +363,47 @@ Video from the Air Unit is back.
 擷取腳本在 VRX 的 `/tmp` 用一個鎖目錄確保同時只有一個擷取。正常結束、Ctrl+C 和 SSH 斷線都會清掉它，但腳本若被強制終止就會留下，下一次啟動原本只會印出 `Another capture may be running` 然後結束，要手動清。現在鎖裡記下建立它的程序編號：那個程序已經不在時，鎖和它留下的擷取檔會被清掉，印出一行說明後照常啟動；程序還在時維持拒絕，並指出是哪個程序；鎖裡沒有編號（舊版留下的，或另一個擷取正在啟動的瞬間）時不動它，只說明怎麼手動清除。沒有鎖卻已有 `/tmp/vdump.*` 的情況不變：那可能是有人在手動使用 kestrel-gnd 的擷取功能，腳本不會碰。
 
 兩者都只在 Mac 上以測試驗證，尚未在 VRX 上遇到實際的情況。
+
+### 在 Mac 上疊加 fpvOS 的 HUD（`--osd`，實驗）
+
+轉送的是相機的原始串流，沒有 HUD：kestrel-gnd 把 HUD 畫在另一個帶透明度的顯示圖層上，由顯示晶片疊到解碼後的畫面。`--osd` 讓 VRX 把那個圖層上畫的東西另外送出來，由 Mac 上的播放器疊回影像上，所以影像維持低延遲的原始串流，HUD 和接在 VRX 上的螢幕看到的一模一樣（含 kestrel 畫的 Betaflight OSD 項目、主題和選單），VRX 的韌體不必改。
+
+播放器是 [UVC_Viewer](https://github.com/uijin/UVC_Viewer) 的 `--rtp` 模式（目前只在它本機的 `fpvos-rtp` 分支，尚未推送）：在 UDP 5600 收影像、TCP 5602 收 HUD，按 O 開關 HUD。QGroundControl 不能疊加外來的圖層，所以這個功能和它無關；兩者不能同時佔用 5600。
+
+```bash
+open ~/hobby/VTX/UVC_Viewer/UVC_Viewer.app --args --rtp
+python3 scripts/vrx-hevc.py --recommended --osd
+```
+
+做法在 `scripts/vrx-rtp/osd.go` 和 `osd_linux.go`：發送程式另開一個最低優先權的程序（`vrx-rtp osd`），向顯示系統（DRM）找出正在顯示 ARGB8888 畫面的那個圖層（VRX Pro 上是 1920×1080 的 `Smart0-win0`；解碼後的影像在另一個 NV12 圖層），每秒最多 10 次把它目前的緩衝區映射進來讀取，讀完就放開。讀到的內容切成 32 像素寬的格子，只送和上次不同的格子，而且只送其中不透明的區段，以 TCP 傳到 Mac。傳輸格式寫在 `osd.go` 開頭。
+
+12 月 18 日實測（720p60、原廠 Ascent Lite+、未解鎖，機體在室內移動）：
+
+| | 數字 |
+|---|---:|
+| 每張讀取時間 | 25 ms（讀圖層的 23%） |
+| 更新率 | 每秒 10 張；畫面靜止時降到每秒 2 張 |
+| VRX 的處理器 | 一顆核心的約 25%，靜止時約 5% |
+| 資料量 | 每秒 116–205 kB；完整的一張約 0.95 MB，只在連上時和畫面整個切換時出現 |
+| 對影像轉送的影響 | `VRX output` 的長短間隔和沒開時沒有差別 |
+| Mac 上 UVC_Viewer 的 CPU | 只有影像 6.9%，加上每秒變動約 7 次的 HUD 7.0% |
+
+目視：面板位置和半透明邊緣正確，小字清楚，開關 HUD 時影像的流暢度沒有差別。Mac 的 WindowServer 和 GPU 使用率在有無 HUD 之間的差距小於量測本身的起伏（那組量測的 HUD 是以抓到的畫面合成的更新，不是飛行中的）。
+
+過程中確定的幾件事：
+
+- **讀顯示記憶體很慢，和內容無關。** 整張 1920×1080 讀一次要 84 ms（FFmpeg 的 `kmsgrab` 加 `hwdownload` 是 53 ms），任何壓縮都在這之上；把一張壓成 PNG 要 1.26 秒。所以不壓縮，改成少讀：記住每一行哪些格子有東西，下一張只讀那些格子、左右各一格和上下各 32 行，每秒再每四行整行讀一次以發現新出現的內容。
+- **隔點取樣不可行。** 最先的版本每隔一個像素取一個（960×540），讀取要 42 ms，而且小字的筆畫被丟掉，放大後無法辨識。
+- **一次把約 1 MB 交給 TCP，整條 USB 網路會停住約 4 秒。** 不只 HUD 的連線，ping 也延遲到 4 秒才回，每隔幾秒重複，三次測試三次發生；以 SSH 傳同樣大小的突發資料不會，沒有執行 HUD 讀取時也不會。把每張切成 16 kB、以每秒 8 MB 的固定速率送出後沒有再發生（兩次專門的測試和之後的飛行）。原因沒有查明，只避開了觸發條件。影像本身最大的一批約 70 kB，沒有觸發過。
+- **只送有變化的格子。** 飛行中幾乎每一張都有數字在變，整張重送要每秒 4.5–5.7 MB，被每秒 8 MB 的上限卡在每秒 6–7 張。改成只送變動的格子後是每秒 116–205 kB、每秒 10 張。
+- **播放器不能每次重做整張圖。** UVC_Viewer 最初每收到一張就建立一張 8 MB 的圖交給系統合成，移動機體時看得出影像變頓。改成直接改寫和顯示系統共用的記憶體（兩份輪流）後，開關 HUD 看不出差別。
+
+還沒確定的：
+
+- **一次原因不明的重開機。** 最初評估時以 FFmpeg 連續擷取（四個執行緒、預設會先囤積約 75 張、把幾百 MB 寫進 `/tmp`），VRX 在半分鐘內斷電重開：電源晶片記錄的開機原因是接上電源，沒有留下當機紀錄，而 VRX 是外接供電。之後一次只讀一張的方式（FFmpeg 每秒 15 張跑一分鐘，以及這裡的實作跑過的每一次）都沒有再發生，但原因沒有找到。
+- **解鎖飛行時還沒用過**，也沒有測過會讓面板跟著機身移動的 Dynamic HUD 設定；那時每張變動的格子會多得多。
+- **需要顯示輸出是開著的**（擷取腳本本來就會在沒有螢幕時打開虛擬 HDMI），而且要以 root 執行。
+- **fpvOS 和 UVC_Viewer 的格式版本要一致**；不一致時播放器會關閉 HUD 的連線並在日誌裡說明，影像不受影響。
 
 ### 端到端延遲
 

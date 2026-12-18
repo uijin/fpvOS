@@ -86,7 +86,9 @@ class NativeForward(unittest.TestCase):
                      "--recommended --probe", "--recommended --replay none", "--recommended --live",
                      "--recommended --check", "--recommended --buffered", "--recommended --timing",
                      "--recommended --fixed", "--recommended --native --buffer-ms 20",
-                     "--recommended --buffer-ms 46", "--recommended --paced --spread"]:
+                     "--recommended --buffer-ms 46", "--recommended --paced --spread",
+                     "--osd --qgc", "--osd --udp --qgc", "--osd --probe",
+                     "--osd --replay none --paced --qgc", "--recommended --osd --replay none"]:
             self.assertEqual(subprocess.run([sys.executable, str(CLI), *args.split()],
                                            capture_output=True).returncode, 2)
 
@@ -275,6 +277,10 @@ class PacedLive(unittest.TestCase):
                                          "--timing-log", "x"])]:
             with self.subTest(extra=extra):
                 self.assertEqual(self.launch("--recommended", *extra), self.launch(*long))
+        # --osd: the receiver's HUD too, to the viewer's TCP port on the same Mac.
+        with_hud = self.launch("--recommended", "--osd")
+        self.assertEqual(with_hud[-5:], ["-osd-port", "5602", "-dest", "192.168.3.200:5600", ""])
+        self.assertEqual(with_hud[:-5] + with_hud[-3:], args)
 
 
 class PacedReplay(unittest.TestCase):

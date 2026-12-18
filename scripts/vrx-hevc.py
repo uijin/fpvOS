@@ -245,6 +245,8 @@ def receive_hevc(packet, partial):
 RTP_DIR = Path(__file__).resolve().with_name("vrx-rtp")
 # The senders that hold a picture for up to --buffer-ms after it arrives.
 LIMITED = ("paced", "spread")
+# --osd: the TCP port a viewer takes the receiver's HUD on (vrx-rtp/osd.go).
+OSD_PORT = 5602
 # --recommended: the sender and wait limit docs/VRX-SLICE.zh-TW.md settles on
 # for QGroundControl, from the flights of 2026-12-18.
 RECOMMENDED_SENDER, RECOMMENDED_BUFFER_MS = "spread", 35
@@ -280,6 +282,8 @@ def sender_command(args, port, size):
         cmd.extend(["-buffer-ms", str(args.buffer_ms)])
     if args.fine_poll:
         cmd.append("-fine-poll")
+    if getattr(args, "osd", False):
+        cmd.extend(["-osd-port", str(OSD_PORT)])
     if args.timing_log:
         cmd.append("-timing-log")
     if args.probe:
@@ -656,6 +660,10 @@ if __name__ == "__main__":
     mode.add_argument("--timing", action="store_true",
                       help="compare send schedules on a --replay recording at --buffer-ms "
                            "(0-100 ms, default 30), without playing it")
+    parser.add_argument("--osd", action="store_true",
+                        help="experimental: with --udp and a native sender, also send the receiver's HUD "
+                             f"(its display's OSD plane) to TCP {OSD_PORT} on this Mac, for a viewer that "
+                             "lays it over the video")
     parser.add_argument("--recommended", action="store_true",
                         help="a live session for QGroundControl with the recommended settings: "
                              f"--udp --{RECOMMENDED_SENDER} --buffer-ms {RECOMMENDED_BUFFER_MS} "
@@ -679,6 +687,8 @@ if __name__ == "__main__":
         parser.error("--timing requires --replay alone")
     if args.timing_log and (args.replay or args.probe or not (args.udp and args.sender)):
         parser.error("--timing-log requires --udp with --native, --slice or --paced")
+    if args.osd and (args.replay or args.probe or not (args.udp and args.sender)):
+        parser.error("--osd requires --udp with --native, --slice, --paced or --spread")
     if args.fine_poll and (args.replay or not (args.probe or (args.udp and args.sender))):
         parser.error("--fine-poll requires --probe, or --udp with --native, --slice or --paced")
     if args.sender == "fixed" or args.sender in LIMITED:
