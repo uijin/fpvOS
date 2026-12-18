@@ -203,6 +203,14 @@ QGC 重啟影像接收時會短暫關閉 UDP 埠，VRX 的下一次寫入會得�
 
 實際的 6 次短間隔都在 9.7 ms 以上，剛好落在 10 ms 的門檻邊緣。目視比 `--paced --buffer-ms 35` 那次更流暢。目前建議的設定是 `--spread --buffer-ms 35 --fine-poll`。
 
+這組設定可以只打 `--recommended`，等同 `--udp --spread --buffer-ms 35 --qgc --fine-poll`：
+
+```bash
+python3 scripts/vrx-hevc.py --recommended
+```
+
+旁邊另外指定的發送模式、`--buffer-ms`、`--fps`、`--host` 或 `--timing-log` 只取代對應的那一項，例如 `--recommended --buffer-ms 40`，或用 `--recommended --native` 取得不等待的最低延遲。它是即時轉送給 QGC 專用的，不能和 `--replay`、`--probe`、`--live`、`--check` 併用。單獨的 `--qgc` 仍是最早的 SSH 轉送路徑，行為沒有改變。
+
 ### 端到端延遲
 
 12 月 18 日以毫秒計時器量測：相機對著螢幕上的計時器（[latency-clock.html](../out/latency-clock.html)，在 Git 忽略的 `out/` 內），計時器與 QGC 視窗在同一台 120 Hz 螢幕上，以螢幕截圖同時擷取兩者，讀數相減。場景靜態，關鍵幀小。

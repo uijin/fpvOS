@@ -245,6 +245,9 @@ def receive_hevc(packet, partial):
 RTP_DIR = Path(__file__).resolve().with_name("vrx-rtp")
 # The senders that hold a picture for up to --buffer-ms after it arrives.
 LIMITED = ("paced", "spread")
+# --recommended: the sender and wait limit docs/VRX-SLICE.zh-TW.md settles on
+# for QGroundControl, from the flights of 2026-12-18.
+RECOMMENDED_SENDER, RECOMMENDED_BUFFER_MS = "spread", 35
 # An access unit delimiter. A raw HEVC parser hands a picture to the decoder
 # only when it sees the next one start: this, after a picture's last packet,
 # saves the viewer one frame period.
@@ -644,7 +647,20 @@ if __name__ == "__main__":
     mode.add_argument("--timing", action="store_true",
                       help="compare send schedules on a --replay recording at --buffer-ms "
                            "(0-100 ms, default 30), without playing it")
+    parser.add_argument("--recommended", action="store_true",
+                        help="a live session for QGroundControl with the recommended settings: "
+                             f"--udp --{RECOMMENDED_SENDER} --buffer-ms {RECOMMENDED_BUFFER_MS} "
+                             "--qgc --fine-poll. Another sender or --buffer-ms beside it "
+                             "replaces that part")
     args = parser.parse_args()
+    if args.recommended:
+        if args.replay or args.probe or args.check or args.live or args.buffered or args.timing:
+            parser.error("--recommended is the live QGroundControl session: beside it, only a sender, "
+                         "--buffer-ms, --fps, --host and --timing-log")
+        args.udp = args.qgc = args.fine_poll = True
+        args.sender = args.sender or RECOMMENDED_SENDER
+        if args.buffer_ms is None and args.sender in LIMITED:
+            args.buffer_ms = RECOMMENDED_BUFFER_MS
     if args.timing and (not args.replay or args.sender or args.udp):
         parser.error("--timing requires --replay alone")
     if args.timing_log and (args.replay or args.probe or not (args.udp and args.sender)):
