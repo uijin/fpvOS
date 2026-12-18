@@ -82,7 +82,11 @@ class NativeForward(unittest.TestCase):
                      "--timing-log x --udp --qgc", "--timing-log x --probe",
                      "--timing-log x --replay none --paced --qgc",
                      "--timing", "--timing --udp", "--timing --replay none --paced",
-                     "--timing --replay none --qgc", "--timing --replay none --buffer-ms 101"]:
+                     "--timing --replay none --qgc", "--timing --replay none --buffer-ms 101",
+                     "--recommended --probe", "--recommended --replay none", "--recommended --live",
+                     "--recommended --check", "--recommended --buffered", "--recommended --timing",
+                     "--recommended --fixed", "--recommended --native --buffer-ms 20",
+                     "--recommended --buffer-ms 46", "--recommended --paced --spread"]:
             self.assertEqual(subprocess.run([sys.executable, str(CLI), *args.split()],
                                            capture_output=True).returncode, 2)
 
@@ -190,7 +194,8 @@ class NativeForward(unittest.TestCase):
 
 
 class PacedLive(unittest.TestCase):
-    def test_live_paced_launch(self):
+    def launch(self, *options):
+        """The sender's arguments on the VRX for a live command line."""
         import os
         from unittest.mock import patch
 
@@ -203,26 +208,51 @@ class PacedLive(unittest.TestCase):
             self.assertEqual(cmd[-1], ".")
             Path(cmd[cmd.index("-o")+1]).write_bytes(helper)
 
+        with patch.object(sys, "argv", [str(CLI), *options]), patch("subprocess.run", side_effect=build), \
+                patch("subprocess.Popen", side_effect=StopIteration) as ssh:
+            with self.assertRaises(StopIteration):
+                runpy.run_path(str(CLI), run_name="__main__")
+        cmd = ssh.call_args.args[0]
+        self.assertEqual(cmd[0], "ssh")
+        shell = shlex.split(cmd[-1])
+        with tempfile.TemporaryDirectory() as tmp:
+            shell[2] = "uname() { echo aarch64; }\n" + shell[2].replace("/tmp/vrx-rtp.", tmp + "/vrx-rtp.")
+            env = dict(os.environ, SSH_CONNECTION="192.168.3.200 1234 192.168.3.1 22")
+            result = subprocess.run(shell, input=helper, capture_output=True, check=True, env=env)
+            self.assertFalse(list(Path(tmp).iterdir()))
+        return result.stdout.decode().split("\0")
+
+    def test_live_paced_launch(self):
         for limit in [None, 0, 20, 45]:
-            argv = [str(CLI), "--udp", "--paced", "--qgc", "--fps", "60"]
+            options = ["--udp", "--paced", "--qgc", "--fps", "60"]
             if limit is not None:
-                argv.extend(["--buffer-ms", str(limit)])
-            with patch.object(sys, "argv", argv), patch("subprocess.run", side_effect=build), \
-                    patch("subprocess.Popen", side_effect=StopIteration) as ssh:
-                with self.assertRaises(StopIteration):
-                    runpy.run_path(str(CLI), run_name="__main__")
-            cmd = ssh.call_args.args[0]
-            self.assertEqual(cmd[0], "ssh")
-            shell = shlex.split(cmd[-1])
-            with tempfile.TemporaryDirectory() as tmp:
-                shell[2] = "uname() { echo aarch64; }\n" + shell[2].replace("/tmp/vrx-rtp.", tmp + "/vrx-rtp.")
-                env = dict(os.environ, SSH_CONNECTION="192.168.3.200 1234 192.168.3.1 22")
-                result = subprocess.run(shell, input=helper, capture_output=True, check=True, env=env)
-                self.assertFalse(list(Path(tmp).iterdir()))
-            args = result.stdout.decode().split("\0")
+                options.extend(["--buffer-ms", str(limit)])
+            args = self.launch(*options)
             self.assertEqual(args[:4], ["-mode", "paced", "-fps", "60"])
             self.assertEqual(args[-5:], ["-buffer-ms", str(30 if limit is None else limit),
                                          "-dest", "192.168.3.200:5600", ""])
+
+    def test_recommended(self):
+        # The preset is the long command line, argument for argument.
+        args = self.launch("--recommended")
+        self.assertEqual(args[:4], ["-mode", "spread", "-fps", "60"])
+        self.assertEqual(args[-6:], ["-buffer-ms", "35", "-fine-poll", "-dest", "192.168.3.200:5600", ""])
+        self.assertEqual(args, self.launch("--udp", "--spread", "--buffer-ms", "35", "--qgc", "--fine-poll"))
+        # Naming what it already implies changes nothing.
+        self.assertEqual(args, self.launch("--recommended", "--qgc", "--udp", "--fine-poll", "--spread"))
+        # A sender, a limit or a frame rate named beside it replaces that part only.
+        for extra, long in [
+                (["--buffer-ms", "40"], ["--udp", "--spread", "--buffer-ms", "40", "--qgc", "--fine-poll"]),
+                (["--buffer-ms", "0"], ["--udp", "--spread", "--buffer-ms", "0", "--qgc", "--fine-poll"]),
+                (["--paced"], ["--udp", "--paced", "--buffer-ms", "35", "--qgc", "--fine-poll"]),
+                (["--native"], ["--udp", "--native", "--qgc", "--fine-poll"]),
+                (["--slice"], ["--udp", "--slice", "--qgc", "--fine-poll"]),
+                (["--fps", "120"], ["--udp", "--spread", "--buffer-ms", "35", "--qgc", "--fine-poll",
+                                    "--fps", "120"]),
+                (["--timing-log", "x"], ["--udp", "--spread", "--buffer-ms", "35", "--qgc", "--fine-poll",
+                                         "--timing-log", "x"])]:
+            with self.subTest(extra=extra):
+                self.assertEqual(self.launch("--recommended", *extra), self.launch(*long))
 
 
 class PacedReplay(unittest.TestCase):
