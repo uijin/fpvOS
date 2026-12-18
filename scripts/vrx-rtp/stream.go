@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"os"
 	"time"
 )
 
@@ -137,6 +138,38 @@ type stream struct {
 	total, sent  int
 	fed          bool  // there has been a read
 	lastAt       int64 // ...at this time
+	unkeyed      bool  // pictures are coming that no stream can start from
+	unkeyedAt    int64 // ...since this time
+	unkeyedSaid  bool  // ...and it has been said
+}
+
+// A stock Air Unit sends a keyframe every 25 pictures. This long without a
+// whole one, in microseconds, and the viewer's frozen picture needs a word:
+// the keyframes are the largest pictures and the first a weak link damages,
+// and a stream with intra refresh has none unless one is asked for.
+const keyframeWait = 5 * 1000000
+
+// awaitKeyframe follows whether a new picture can be sent, and says so once
+// when none has been for keyframeWait, and again when one can. A backlog
+// being passed over is not waiting.
+func (s *stream) awaitKeyframe(sending, stale bool, at int64) {
+	if s.rtp == nil || stale {
+		return
+	}
+	if sending {
+		if s.unkeyedSaid {
+			fmt.Fprintf(os.Stderr, "A keyframe after %.1f s: sending again\n", float64(at-s.unkeyedAt)/1000000)
+		}
+		s.unkeyed, s.unkeyedSaid = false, false
+		return
+	}
+	if !s.unkeyed {
+		s.unkeyed, s.unkeyedAt = true, at
+	} else if !s.unkeyedSaid && at-s.unkeyedAt >= keyframeWait {
+		s.unkeyedSaid = true
+		fmt.Fprintf(os.Stderr, "No whole keyframe in %d s: pictures arrive, but none that a viewer can start from. "+
+			"Its picture stays frozen until one does.\n", keyframeWait/1000000)
+	}
 }
 
 // Video that stops for this long, in microseconds, has stopped: the Air Unit
@@ -153,6 +186,7 @@ const silence = 1000000
 func (s *stream) resume() {
 	s.discard()
 	s.keyed, s.resync = false, true
+	s.unkeyed, s.unkeyedSaid = false, false
 	s.startup = startupClock{}
 	s.buf, s.next, s.remaining = s.buf[:0], header{}, 0
 }
@@ -267,6 +301,7 @@ func (s *stream) beginNAL(nal []byte, at int64) error {
 			s.stats.backlog++
 		}
 		*p = picture{kind: kind, header: h, first: at, send: s.rtp != nil && !stale && (s.keyed || key)}
+		s.awaitKeyframe(p.send, stale, at)
 	} else if p.count == 0 || kind != p.kind || (p.header.valid && h.valid && h.id != p.header.id) {
 		s.stats.bad++
 		return nil

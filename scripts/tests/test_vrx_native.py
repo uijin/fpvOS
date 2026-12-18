@@ -426,12 +426,15 @@ class FakeKestrel(threading.Thread):
 class CaptureScript(unittest.TestCase):
     """vrx-hevc.sh against a stand-in for kestrel-gnd: every byte once, in order."""
 
-    def capture(self, follow, reconnect_after=None, seconds=5, pause=None):
+    def capture(self, follow, reconnect_after=None, seconds=5, pause=None, prepare=None, refused=False):
+        """Run the script for some seconds, or (refused) until it gives up at the start."""
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             box, shims = tmp / "tmp", tmp / "bin"
             box.mkdir()
             shims.mkdir()
+            if prepare:
+                prepare(box)
             # The default reader times its three seconds by /proc/uptime,
             # which only Linux has: a file kept at the clock stands in.
             uptime, ticking = tmp / "uptime", threading.Event()
@@ -468,10 +471,14 @@ class CaptureScript(unittest.TestCase):
             collect = threading.Thread(target=lambda: output.extend(reader.stdout.read()), daemon=True)
             collect.start()
             try:
-                time.sleep(seconds)
-                self.assertIsNone(reader.poll(), "the capture stopped by itself")
+                if refused:
+                    self.assertEqual(reader.wait(timeout=10), 1)
+                else:
+                    time.sleep(seconds)
+                    self.assertIsNone(reader.poll(), "the capture stopped by itself")
             finally:
-                os.killpg(reader.pid, 15)
+                if reader.poll() is None:
+                    os.killpg(reader.pid, 15)
                 reader.wait(timeout=5)
                 kestrel.stop.set()
                 kestrel.join(timeout=5)
@@ -480,8 +487,10 @@ class CaptureScript(unittest.TestCase):
             reader.stdout.close()
             reader.stderr.close()
             ticking.set()
-            # The script's own files are gone. kestrel may have written one more.
-            self.assertEqual({p.name for p in box.iterdir()} - {"vdump.bin", "vdump.ps"}, set(), errors)
+            self.left = {str(p.relative_to(box)): p.read_bytes() for p in box.rglob("*") if p.is_file()}
+            if not refused:
+                # The script's own files are gone. kestrel may have written one more.
+                self.assertEqual({p.name for p in box.iterdir()} - {"vdump.bin", "vdump.ps"}, set(), errors)
             return bytes(output), kestrel
 
     def check(self, output, kestrel, seconds):
@@ -514,6 +523,38 @@ class CaptureScript(unittest.TestCase):
         self.assertEqual(said, ["Waiting for video from the Air Unit...",
                                 "Video from the Air Unit stopped. Waiting for it to return. Ctrl+C ends the session.",
                                 "Video from the Air Unit is back."], self.errors)
+
+    # A capture that was killed outright left its lock, a request and a dump.
+    # Its process is gone, so the next capture clears them and runs.
+    def test_what_a_killed_capture_left_is_cleared(self):
+        gone = subprocess.Popen(["true"])
+        gone.wait()
+
+        def left(box):
+            (box / "vrx-hevc.lock").mkdir()
+            (box / "vrx-hevc.lock" / "pid").write_text(f"{gone.pid}\n")
+            (box / "vrx-hevc.lock" / "request").write_text("6\n")
+            (box / "vdump.bin").write_bytes(b"OLD!" * 64)
+            (box / "vdump.ps").write_bytes(b"old")
+        output, kestrel = self.capture(False, seconds=5, prepare=left)
+        self.check(output, kestrel, 5)
+        self.assertIn(f"Clearing what a capture that ended abnormally (process {gone.pid}) left in /tmp", self.errors)
+
+    # One that is still running is another matter, and so is a lock that does
+    # not say whose it is: nothing is touched.
+    def test_another_capture_is_left_alone(self):
+        for pid, said in [(f"{os.getpid()}\n", f"Another capture is running on the receiver (process {os.getpid()})"),
+                          (None, "does not say whose it is"), ("soon\n", "does not say whose it is")]:
+            def taken(box):
+                (box / "vrx-hevc.lock").mkdir()
+                (box / "vrx-hevc.lock" / "request").write_text("6\n")
+                if pid:
+                    (box / "vrx-hevc.lock" / "pid").write_text(pid)
+            with self.subTest(pid=pid):
+                output, kestrel = self.capture(False, prepare=taken, refused=True)
+                self.assertEqual(output, b"")
+                self.assertIn(said, self.errors)
+                self.assertEqual(self.left, {"vrx-hevc.lock/request": b"6\n", **({"vrx-hevc.lock/pid": pid.encode()} if pid else {})})
 
     @unittest.skipUnless(shutil.which("go"), "requires Go")
     def test_follow_across_a_battery_change(self):
