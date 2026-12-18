@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 )
@@ -263,6 +264,8 @@ func run() error {
 	path := flag.String("replay", "", "FPVRAW1 input")
 	finePoll := flag.Bool("fine-poll", false, "read the capture file every 1 ms instead of with cat and usleep")
 	logTiming := flag.Bool("timing-log", false, "write each forwarded picture's timing to stdout while sending to -dest")
+	osdPort := flag.Int("osd-port", 0, "also send the receiver's HUD to this TCP port of the -dest host (osd.go)")
+	osdFPS := flag.Int("osd-fps", 10, "HUD pictures a second at most, 1-30")
 	flag.Parse()
 	if *fps < 0 || *fps > 240 || *seconds < 1 || *seconds > 120 || (*path == "") == (*script == "") {
 		return fmt.Errorf("invalid capture/replay arguments")
@@ -374,6 +377,17 @@ func run() error {
 	default:
 		return fmt.Errorf("unknown mode %q", *mode)
 	}
+	if *osdPort != 0 {
+		host, _, err := net.SplitHostPort(*dest)
+		if err != nil || *script == "" || *osdPort < 1024 || *osdPort > 65535 || *osdFPS < 1 || *osdFPS > 30 {
+			return fmt.Errorf("-osd-port (1024-65535) requires -capture and -dest; -osd-fps is 1-30")
+		}
+		stop, err := startOSD(net.JoinHostPort(host, strconv.Itoa(*osdPort)), *osdFPS)
+		if err != nil {
+			return err
+		}
+		defer stop()
+	}
 	if *path != "" {
 		f, err := os.Open(*path)
 		if err != nil {
@@ -411,6 +425,9 @@ func run() error {
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "follow" {
 		os.Exit(followCommand(os.Args[2:]))
+	}
+	if len(os.Args) > 1 && os.Args[1] == "osd" {
+		os.Exit(osdCommand(os.Args[2:]))
 	}
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, err)

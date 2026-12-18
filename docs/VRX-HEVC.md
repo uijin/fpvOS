@@ -64,6 +64,13 @@ this way and 86 ms with `--native`. The messages, the statistics and the
 measurements behind these choices are in the
 [notes on the experiments](VRX-SLICE.zh-TW.md).
 
+The stream is the camera's own, so it has no HUD. As an experiment, `--osd`
+also sends what kestrel-gnd draws on the receiver's OSD plane, for a viewer
+that lays it over the video: [UVC_Viewer](https://github.com/uijin/UVC_Viewer)
+with `--rtp`, which takes the place of QGroundControl on UDP 5600. Nothing on
+the receiver is changed. The notes describe how it reads the plane and what
+it costs.
+
 By default the Mac cross-compiles `scripts/vrx-strip.go` for ARM64 Linux
 and transfers it over SSH to a private temporary directory on the VRX.
 It strips AR8030 metadata before FFmpeg parses the stream. This avoids
