@@ -27,18 +27,29 @@ import (
 // answer do not change it: they are not known yet. planSpread and the live
 // sender both use it.
 func spreadDue(prev time.Duration, first bool, arrived []time.Duration, period, limit time.Duration) time.Duration {
+	return spreadDueEased(prev, first, arrived, period, limit, 0, 0)
+}
+
+// spreadDueEased is spreadDue behind a picture that went out late: the first
+// of those waiting may be held extra longer than limit, and each one after
+// it step less, which is what it will be allowed when its own turn comes.
+func spreadDueEased(prev time.Duration, first bool, arrived []time.Duration, period, limit, extra, step time.Duration) time.Duration {
 	if first {
 		return arrived[0]
 	}
+	held := func(j int) time.Duration { return limit + maxDuration(0, extra-time.Duration(j)*step) }
 	now := maxDuration(prev, arrived[0])
-	due := maxDuration(now, minDuration(prev+period, arrived[0]+limit))
+	due := maxDuration(now, minDuration(prev+period, arrived[0]+held(0)))
 	for j := 1; j < len(arrived) && arrived[j] <= due; j++ {
 		now = maxDuration(now, arrived[j])
-		slot := (arrived[j] + limit - prev) / time.Duration(j+1)
+		slot := (arrived[j] + held(j) - prev) / time.Duration(j+1)
 		due = maxDuration(now, minDuration(due, prev+slot))
 	}
 	return due
 }
+
+// How much of a late picture's delay each one behind it makes up.
+func spreadEase(period time.Duration) time.Duration { return period / 6 }
 
 // A picture older than this when its turn comes is a stall, not jitter.
 const spreadStale = 100 * time.Millisecond
@@ -73,6 +84,7 @@ type spreadSender struct {
 	current     [][]byte
 	queue       []spreadPicture
 	prev        time.Duration
+	extra       time.Duration // beyond limit, for the pictures behind one that went out late
 	started     bool
 	scratch     []time.Duration
 	refused     time.Time // since when the viewer's port has been closed
@@ -115,7 +127,7 @@ func (q *spreadSender) due() time.Duration {
 	for _, p := range q.queue {
 		q.scratch = append(q.scratch, p.ready)
 	}
-	return spreadDue(q.prev, !q.started, q.scratch, q.period, q.limit)
+	return spreadDueEased(q.prev, !q.started, q.scratch, q.period, q.limit, q.extra, spreadEase(q.period))
 }
 
 // send writes the first queued picture. now is when the caller woke for it.
@@ -137,12 +149,19 @@ func (q *spreadSender) send(now time.Time, due time.Duration) error {
 		fmt.Fprintf(os.Stderr, "Viewer's UDP port is open again, after %.1f s\n", q.lastRefused.Sub(q.refused).Seconds())
 		q.refused = time.Time{}
 	}
-	// After a stall, carry on from now: no burst to catch up.
-	if at-due >= q.period/2 {
-		q.prev = at
+	// A stall: woken late, or held up between the packets (15 ms once in the
+	// flight of 2026-12-18, the wake on time). Carry on from when the picture
+	// really went. The pictures behind it have used up their own limits by
+	// then and would follow at once, so they may wait that much longer, by
+	// at most a period, and the lateness is made up a sixth of a period a
+	// picture: no burst to catch up.
+	if late := q.out.now().Sub(q.base) - due; late >= q.period/2 {
+		q.prev = due + late
+		q.extra = minDuration(late, q.period)
 		q.out.resets++
 	} else {
 		q.prev = due
+		q.extra = maxDuration(0, q.extra-spreadEase(q.period))
 	}
 	q.started = true
 	return nil

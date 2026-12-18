@@ -91,10 +91,11 @@ func spreadReplay(t *testing.T, sample []byte, fps int, limit time.Duration, log
 }
 
 var stallAt = -1
+var stallLength = 200 * time.Millisecond
 
 func stallFor(n int) time.Duration {
 	if n == stallAt {
-		return 200 * time.Millisecond
+		return stallLength
 	}
 	return 0
 }
@@ -328,3 +329,52 @@ func TestSpreadLive(t *testing.T) {
 		}
 	}
 }
+
+// A picture whose packets take 15 ms to write, as one did in the flight of
+// 2026-12-18: the sender woke on time, so only the end of the write shows it.
+// The pictures behind it have little of their limit left. They must not
+// follow at once: the lateness is made up over the next few. That holds for
+// a stall of up to a period, at any picture of the flight case.
+func TestSpreadAfterASlowWrite(t *testing.T) {
+	const limit = 35 * msec
+	period := time.Second / 60
+	a := flightCase(t)
+	sample := flightSample(t)
+	defer func() { stallAt, stallLength = -1, 200*msec }()
+	// What the schedule does undisturbed, to compare each run with.
+	stallAt = -1
+	calm, _, _ := spreadReplay(t, sample, 60, limit, nil, func(int) {})
+	for _, stallLength = range slowWrites {
+		shortest := period
+		for at := 2; at < len(a)-1; at++ {
+			stallAt = at
+			out, _, q := spreadReplay(t, sample, 60, limit, nil, func(int) {})
+			if len(out.markers) != len(a) {
+				t.Fatalf("%v at picture %d: %d of %d pictures sent", stallLength, at, len(out.markers), len(a))
+			}
+			if late := out.markers[at] - calm.markers[at]; late != stallLength {
+				t.Fatalf("picture %d left %v late, the fixture means %v", at, late, stallLength)
+			}
+			for i := at + 1; i < len(a); i++ {
+				// None so close behind another that a viewer would drop one.
+				gap := out.markers[i] - out.markers[i-1]
+				if gap < 10*msec {
+					t.Errorf("%v at picture %d: picture %d followed after %v", stallLength, at, i, gap)
+				}
+				shortest = minDuration(shortest, gap)
+				// Held past the limit by no more than the write took, and by
+				// less each picture: within the limit again seven pictures on.
+				over := out.markers[i] - a[i].at - limit
+				if over > stallLength || (i >= at+7 && over > time.Microsecond) {
+					t.Errorf("%v at picture %d: picture %d held %v past the limit", stallLength, at, i, over)
+				}
+			}
+			if at < len(a)-8 && q.extra != 0 {
+				t.Errorf("%v at picture %d: %v of extra limit left at the end", stallLength, at, q.extra)
+			}
+		}
+		t.Logf("a write of %v, at each of %d pictures: the closest two behind it %v apart", stallLength, len(a)-3, shortest)
+	}
+}
+
+var slowWrites = []time.Duration{9 * msec, 12 * msec, 15 * msec, 16 * msec}
