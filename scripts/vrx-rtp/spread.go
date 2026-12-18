@@ -49,6 +49,12 @@ const spreadStale = 100 * time.Millisecond
 // of a session unless it goes on for this long.
 const spreadRefused = 10 * time.Second
 
+// The refusal comes back about a millisecond after a datagram went out, so a
+// whole keyframe can be written to a closed port before the next write
+// fails. One picture sent says nothing: the port is open again once nothing
+// has been refused for this long.
+const spreadAccepted = 2 * time.Second
+
 type spreadPicture struct {
 	packets [][]byte
 	ready   time.Duration // complete, from the first read
@@ -62,14 +68,15 @@ type spreadSender struct {
 	period, limit time.Duration
 	log           *timingLog
 
-	base    time.Time     // the first read
-	ready   time.Duration // of the read being parsed
-	current [][]byte
-	queue   []spreadPicture
-	prev    time.Duration
-	started bool
-	scratch []time.Duration
-	refused time.Time // since when the viewer's port has been closed
+	base        time.Time     // the first read
+	ready       time.Duration // of the read being parsed
+	current     [][]byte
+	queue       []spreadPicture
+	prev        time.Duration
+	started     bool
+	scratch     []time.Duration
+	refused     time.Time // since when the viewer's port has been closed
+	lastRefused time.Time
 }
 
 // closed reports whether a failed write is the viewer's port being closed
@@ -80,8 +87,9 @@ func (q *spreadSender) closed(err error, now time.Time) bool {
 	}
 	if q.refused.IsZero() {
 		q.refused = now
-		fmt.Fprintln(os.Stderr, "Viewer's UDP port is closed. Sending again from the next keyframe...")
+		fmt.Fprintln(os.Stderr, "Viewer's UDP port is closed. Trying again at each keyframe...")
 	}
+	q.lastRefused = now
 	return now.Sub(q.refused) < spreadRefused
 }
 
@@ -125,7 +133,10 @@ func (q *spreadSender) send(now time.Time, due time.Duration) error {
 	if q.log != nil && head.noted {
 		q.log.record(&head.meta, q.out.now().Sub(q.base))
 	}
-	q.refused = time.Time{}
+	if !q.refused.IsZero() && now.Sub(q.lastRefused) >= spreadAccepted {
+		fmt.Fprintf(os.Stderr, "Viewer's UDP port is open again, after %.1f s\n", q.lastRefused.Sub(q.refused).Seconds())
+		q.refused = time.Time{}
+	}
 	// After a stall, carry on from now: no burst to catch up.
 	if at-due >= q.period/2 {
 		q.prev = at

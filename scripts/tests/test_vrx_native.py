@@ -262,6 +262,27 @@ class PacedReplay(unittest.TestCase):
                     str(30 if limit is None else limit)])
 
 
+class PictureEnd(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("ffmpeg"), "requires FFmpeg")
+    def test_delimiters_do_not_change_the_pictures(self):
+        if b"libx265" not in subprocess.check_output(["ffmpeg", "-hide_banner", "-encoders"]):
+            self.skipTest("requires libx265 to generate a short sample")
+        end = vrx["PICTURE_END"]
+        self.assertEqual((end[4] >> 1, end[5]), (35, 1))  # access unit delimiter, temporal id 0
+        source = encode(60)
+        pictures, current, started = [], b"", False
+        for nal in source.replace(b"\0\0\0\1", b"\0\0\1").split(b"\0\0\1")[1:]:
+            vcl = nal[0] >> 1 < 32
+            if started and (not vcl or nal[2] & 0x80):
+                pictures.append(current)
+                current, started = b"", False
+            current += b"\0\0\0\1" + nal
+            started = started or vcl
+        pictures.append(current)
+        self.assertEqual(len(pictures), 12)
+        self.assertEqual(decode(b"".join(picture + end for picture in pictures)), decode(source))
+
+
 class TimingLog(unittest.TestCase):
     def test_saved_even_when_cut_short(self):
         with tempfile.TemporaryDirectory() as tmp:
