@@ -248,8 +248,9 @@ LIMITED = ("paced", "spread")
 # --osd: the TCP port a viewer takes the receiver's HUD on (vrx-rtp/osd.go).
 OSD_PORT = 5602
 # --recommended: the sender and wait limit docs/VRX-SLICE.zh-TW.md settles on
-# for QGroundControl, from the flights of 2026-12-18.
-RECOMMENDED_SENDER, RECOMMENDED_BUFFER_MS = "spread", 35
+# for QGroundControl: 60 ms from the flights of 2026-12-19, where it left a
+# fifth of the long intervals 35 ms did and the pilot felt no lag.
+RECOMMENDED_SENDER, RECOMMENDED_BUFFER_MS = "spread", 60
 # An access unit delimiter. A raw HEVC parser hands a picture to the decoder
 # only when it sees the next one start: this, after a picture's last packet,
 # saves the viewer one frame period.
@@ -649,7 +650,7 @@ if __name__ == "__main__":
                         help="experimental: the native sender or --probe reads the VRX capture file "
                              "every 1 ms, instead of about every 10 ms with cat and usleep")
     parser.add_argument("--buffer-ms", type=int,
-                        help="maximum wait for --paced and --spread (0-45 ms, default 30), "
+                        help="maximum wait for --paced and --spread (0-100 ms, default 30), "
                              "or SSH QGC pacing delay (0-200 ms, default 25)")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--probe", action="store_true", help="measure slice timing without forwarding video")
@@ -705,8 +706,8 @@ if __name__ == "__main__":
             parser.error("--timing requires --buffer-ms between 0 and 100")
     elif (args.replay or args.udp) and args.sender not in LIMITED:
         parser.error("--buffer-ms with --udp or --replay requires --paced or --spread")
-    if args.sender in LIMITED and not 0 <= args.buffer_ms <= 45:
-        parser.error(f"--{args.sender} requires --buffer-ms between 0 and 45")
+    if args.sender in LIMITED and not 0 <= args.buffer_ms <= 100:
+        parser.error(f"--{args.sender} requires --buffer-ms between 0 and 100")
     if args.replay and not (args.probe or args.qgc or args.check or args.timing):
         parser.error("--replay needs --probe, --qgc, --check or --timing")
     if args.replay and not args.probe and not args.timing and not args.sender:
