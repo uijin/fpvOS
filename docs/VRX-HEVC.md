@@ -47,12 +47,15 @@ Open QGroundControl first, close any WebRTC viewing tabs, then run
 python3 scripts/vrx-hevc.py --recommended
 ```
 
-It stands for `--udp --spread --buffer-ms 35 --qgc --fine-poll`. The VRX
+It stands for `--udp --spread --buffer-ms 60 --qgc --fine-poll`. The VRX
 sends HEVC directly to UDP 5600 over USB and holds each complete picture for
-up to 35 ms, so that a keyframe arriving late does not show as a stutter.
-A sender or `--buffer-ms` (0–45) named beside it replaces that part:
-`--recommended --native` for the lowest latency, `--recommended --buffer-ms 45`
-for a weak link.
+up to 60 ms, so that a keyframe arriving late does not show as a stutter. In
+flight a keyframe comes about 40 ms late at the median; 60 ms left a fifth of
+the long intervals that 35 ms did, and more than 60 bought almost nothing
+(flights of 2026-12-19, in `docs/VRX-SLICE.zh-TW.md`).
+A sender or `--buffer-ms` (0–100) named beside it replaces that part:
+`--recommended --native` for the lowest latency, `--recommended --buffer-ms 35`
+for about 20 ms less delay and more stutter at range.
 
 These senders read the frame rate from the stream, so they need no `--fps`
 and follow a change of camera mode. A session also survives a battery change:

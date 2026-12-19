@@ -71,11 +71,11 @@ class NativeForward(unittest.TestCase):
                      "--fixed --replay none --native --qgc", "--fixed --replay none --slice --check",
                      "--fixed --replay none --udp --qgc", "--fixed --replay none --check --fps 0",
                      "--paced --qgc", "--paced --udp --replay none --qgc", "--paced --udp --probe",
-                     "--paced --udp --qgc --buffer-ms 46", "--udp --native --qgc --buffer-ms 30",
+                     "--paced --udp --qgc --buffer-ms 101", "--udp --native --qgc --buffer-ms 30",
                      "--paced --udp --qgc --fps 0", "--paced --replay none --fixed --check",
                      "--paced --replay none --probe", "--paced --replay none --check --buffer-ms -1",
-                     "--paced --replay none --qgc --buffer-ms 46", "--native --replay none --qgc --buffer-ms 30",
-                     "--spread --qgc", "--spread --udp --replay none --qgc", "--spread --udp --qgc --buffer-ms 46",
+                     "--paced --replay none --qgc --buffer-ms 101", "--native --replay none --qgc --buffer-ms 30",
+                     "--spread --qgc", "--spread --udp --replay none --qgc", "--spread --udp --qgc --buffer-ms 101",
                      "--spread --paced --udp --qgc",
                      "--probe --seconds 0", "--replay none --check", "--record none --qgc",
                      "--fine-poll --qgc", "--fine-poll --udp --qgc", "--fine-poll --replay none --probe",
@@ -86,7 +86,7 @@ class NativeForward(unittest.TestCase):
                      "--recommended --probe", "--recommended --replay none", "--recommended --live",
                      "--recommended --check", "--recommended --buffered", "--recommended --timing",
                      "--recommended --fixed", "--recommended --native --buffer-ms 20",
-                     "--recommended --buffer-ms 46", "--recommended --paced --spread",
+                     "--recommended --buffer-ms 101", "--recommended --paced --spread",
                      "--osd --qgc", "--osd --udp --qgc", "--osd --probe",
                      "--osd --replay none --paced --qgc", "--recommended --osd --replay none"]:
             self.assertEqual(subprocess.run([sys.executable, str(CLI), *args.split()],
@@ -260,20 +260,20 @@ class PacedLive(unittest.TestCase):
         # No --fps: the sender reads the rate from the camera's headers.
         args = self.launch("--recommended")
         self.assertEqual(args[:4], ["-mode", "spread", "-fps", "0"])
-        self.assertEqual(args[-6:], ["-buffer-ms", "35", "-fine-poll", "-dest", "192.168.3.200:5600", ""])
-        self.assertEqual(args, self.launch("--udp", "--spread", "--buffer-ms", "35", "--qgc", "--fine-poll"))
+        self.assertEqual(args[-6:], ["-buffer-ms", "60", "-fine-poll", "-dest", "192.168.3.200:5600", ""])
+        self.assertEqual(args, self.launch("--udp", "--spread", "--buffer-ms", "60", "--qgc", "--fine-poll"))
         # Naming what it already implies changes nothing.
         self.assertEqual(args, self.launch("--recommended", "--qgc", "--udp", "--fine-poll", "--spread"))
         # A sender, a limit or a frame rate named beside it replaces that part only.
         for extra, long in [
                 (["--buffer-ms", "40"], ["--udp", "--spread", "--buffer-ms", "40", "--qgc", "--fine-poll"]),
                 (["--buffer-ms", "0"], ["--udp", "--spread", "--buffer-ms", "0", "--qgc", "--fine-poll"]),
-                (["--paced"], ["--udp", "--paced", "--buffer-ms", "35", "--qgc", "--fine-poll"]),
+                (["--paced"], ["--udp", "--paced", "--buffer-ms", "60", "--qgc", "--fine-poll"]),
                 (["--native"], ["--udp", "--native", "--qgc", "--fine-poll"]),
                 (["--slice"], ["--udp", "--slice", "--qgc", "--fine-poll"]),
-                (["--fps", "120"], ["--udp", "--spread", "--buffer-ms", "35", "--qgc", "--fine-poll",
+                (["--fps", "120"], ["--udp", "--spread", "--buffer-ms", "60", "--qgc", "--fine-poll",
                                     "--fps", "120"]),
-                (["--timing-log", "x"], ["--udp", "--spread", "--buffer-ms", "35", "--qgc", "--fine-poll",
+                (["--timing-log", "x"], ["--udp", "--spread", "--buffer-ms", "60", "--qgc", "--fine-poll",
                                          "--timing-log", "x"])]:
             with self.subTest(extra=extra):
                 self.assertEqual(self.launch("--recommended", *extra), self.launch(*long))

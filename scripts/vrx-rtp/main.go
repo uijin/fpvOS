@@ -255,7 +255,7 @@ func followRate(s *stream, paced *replayOutput, spread *spreadSender) func(int) 
 
 func run() error {
 	mode := flag.String("mode", "probe", "probe, frame, slice, paced, spread, fixed or timing (the last two replay only)")
-	bufferMS := flag.Int("buffer-ms", 30, "maximum planned hold in paced and spread modes, 0-45 ms; the limit compared in timing mode")
+	bufferMS := flag.Int("buffer-ms", 30, "maximum planned hold in paced and spread modes, 0-100 ms; the limit compared in timing mode")
 	fps := flag.Int("fps", 0, "camera fps; 0 follows the rate its headers say (not in fixed or timing mode)")
 	dest := flag.String("dest", "", "RTP target")
 	script := flag.String("capture", "", "VRX capture shell")
@@ -282,8 +282,8 @@ func run() error {
 	if *mode == "fixed" && *path == "" {
 		return fmt.Errorf("%s mode requires -replay", *mode)
 	}
-	if (*mode == "paced" || *mode == "spread") && (*bufferMS < 0 || *bufferMS > 45) {
-		return fmt.Errorf("%s mode requires -buffer-ms between 0 and 45", *mode)
+	if (*mode == "paced" || *mode == "spread") && (*bufferMS < 0 || *bufferMS > 100) {
+		return fmt.Errorf("%s mode requires -buffer-ms between 0 and 100", *mode)
 	}
 	if *mode == "timing" {
 		// Compare send schedules on a recording. Nothing is sent.
