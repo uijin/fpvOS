@@ -61,6 +61,10 @@ type (
 	drmHandle struct{ handle, pad uint32 }
 )
 
+// osdKeyDraw is how long after a key from the viewer the plane is read: time
+// for kestrel-gnd to take the key and draw what it does.
+const osdKeyDraw = 30 * time.Millisecond
+
 const (
 	drmFormatARGB8888 = 0x34325241 // "AR24": blue, green, red, alpha in memory
 	drmUniversalPlane = 2
@@ -249,6 +253,10 @@ func osdCommand(args []string) int {
 		readTime, worst time.Duration
 		reported        = time.Now()
 		stop            time.Time
+		// A key from the viewer: until hurried is past, every picture looks
+		// at the whole plane and none waits for a still screen to move.
+		pressed = make(chan struct{}, 1)
+		hurried time.Time
 	)
 	if *seconds > 0 {
 		stop = time.Now().Add(time.Duration(*seconds) * time.Second)
@@ -266,7 +274,7 @@ func osdCommand(args []string) int {
 			}
 			fmt.Fprintf(os.Stderr, "VRX OSD: sending the HUD to %s, up to %d pictures a second\n", *dest, *fps)
 			saidWaiting, scanner.whole = false, true
-			go serveKeys(conn, keyboard)
+			go serveKeys(conn, keyboard, pressed)
 		}
 		if plane == 0 {
 			if plane, err = hudPlane(fd); err != nil {
@@ -281,6 +289,10 @@ func osdCommand(args []string) int {
 			saidNothing = false
 		}
 		started := time.Now()
+		hurry := started.Before(hurried)
+		if hurry {
+			scanner.lookNow()
+		}
 		payload := frame[:0]
 		var width, height int
 		var kind byte
@@ -333,11 +345,19 @@ func osdCommand(args []string) int {
 		wait := osdWait(len(message), *fps, *budget*1000)
 		// A screen that stands still - the idle screen, a menu left open - is
 		// looked at twice a second until it moves again.
-		if unchanged >= *fps && wait < 500*time.Millisecond {
+		if unchanged >= *fps && wait < 500*time.Millisecond && !hurry {
 			wait = 500 * time.Millisecond
 		}
 		if wait -= time.Since(started); wait > 0 {
-			time.Sleep(wait)
+			select {
+			case <-time.After(wait):
+			case <-pressed:
+				// The menu opens, or moves, anywhere on the screen: not
+				// something to find at the next look, up to a second on.
+				// kestrel-gnd draws it within a refresh or two.
+				time.Sleep(osdKeyDraw)
+				hurried = time.Now().Add(time.Second)
+			}
 		}
 	}
 	if conn != nil {

@@ -24,10 +24,16 @@ import (
 //
 // One picture on the wire, little-endian, over TCP:
 //
-//	"FOSD", version (2), flags, 0, 0, width u16, height u16, number u32, payload bytes u32
+//	"FOSD", version (3), flags, 0, 0, width u16, height u16, number u32, payload bytes u32
 //	then runs until the payload ends: row u16, column u16, pixels u16, and
 //	the pixels, four bytes each as the plane has them: blue, green, red,
 //	alpha, colour already multiplied by alpha.
+//
+// A run whose count has osdFill set is that many pixels (the count without
+// the bit) all alike, and one pixel follows it instead of all of them. The
+// menu lays one faint colour over the whole screen: 9 MB a picture as pixels,
+// which USB took more than a second to carry each time the menu opened,
+// closed or faded, and some 0.65 MB as these.
 //
 // A row is cut into cells of osdCell pixels, and no run crosses from one into
 // the next. Without a flag the picture is whole: what no run covers is
@@ -38,10 +44,14 @@ import (
 // there is no payload: nothing changed.
 const (
 	osdMagic   = "FOSD"
-	osdVersion = 2
-	osdSame    = 1
-	osdDelta   = 2
-	osdHeader  = 20
+	osdVersion = 3
+	osdFill    = 0x8000
+	// As many pixels alike are worth a run of their own: it costs ten
+	// bytes, and six more for the run that then has to start after it.
+	osdFillFrom = 8
+	osdSame     = 1
+	osdDelta    = 2
+	osdHeader   = 20
 	// Two runs with this many transparent pixels between them are sent as
 	// one: a run's six bytes of header cost more than the four of a pixel.
 	osdBridge = 1
@@ -72,10 +82,37 @@ func appendRuns(dst []byte, y, x0 int, row []byte, step int, cells *uint64) []by
 			}
 		}
 		from := x0 + x
-		dst = append(dst, byte(y), byte(y>>8), byte(from), byte(from>>8), byte(end-x), byte((end-x)>>8))
-		for i := x; i < end; i++ {
-			dst = append(dst, row[i*stride:i*stride+4]...)
+		// The run, cut where enough pixels in a row are alike.
+		head := func(a, b, fill int) {
+			dst = append(dst, byte(y), byte(y>>8), byte(x0+a), byte((x0+a)>>8), byte(b-a), byte((b-a)>>8|fill>>8))
 		}
+		pixel := func(i int) uint32 {
+			return uint32(row[i*stride]) | uint32(row[i*stride+1])<<8 | uint32(row[i*stride+2])<<16 | uint32(row[i*stride+3])<<24
+		}
+		plain := func(a, b int) {
+			if a == b {
+				return
+			}
+			head(a, b, 0)
+			for i := a; i < b; i++ {
+				dst = append(dst, row[i*stride:i*stride+4]...)
+			}
+		}
+		pending := x
+		for i := x; i < end; {
+			alike := i + 1
+			for alike < end && pixel(alike) == pixel(i) {
+				alike++
+			}
+			if alike-i >= osdFillFrom {
+				plain(pending, i)
+				head(i, alike, osdFill)
+				dst = append(dst, row[i*stride:i*stride+4]...)
+				pending = alike
+			}
+			i = alike
+		}
+		plain(pending, end)
 		for cell := from / osdCell; cell <= (x0+end-1)/osdCell; cell++ {
 			*cells |= 1 << uint(cell)
 		}
@@ -103,11 +140,44 @@ type osdScanner struct {
 	cells []uint64
 	next  []uint64
 	sent  []uint64 // by row and cell: what the viewer has there, 0 for nothing
+	dirty []uint64 // by row: the cells a sampled row found changed, and their neighbours
+	edge  []uint64 // by row: the cells that hold something where the row above does not, or the other way
 	row   []byte
 	since int
+	phase int  // which rows in osdSample are this picture's
 	whole bool // the next picture is for a viewer that has none: all of it
 	read  int  // bytes read from the plane for the last picture
 }
+
+// Reading the display's memory is what a picture costs, and it costs by the
+// amount read: 65 ms for all of a 1920x1080 plane on the VRX Pro, thirty times
+// what ordinary memory takes. So of the rows that may hold something only
+// every osdSample-th is read, a different one each picture, and the others
+// only where one of those shows a change: around it, osdNear rows up and down
+// and a cell to either side. A HUD's digits and bars are taller than that,
+// so a change is all there in the picture that finds it. What changes on
+// fewer rows than osdSample, between the rows read, waits until its rows
+// are: three pictures at most.
+//
+// osdNear is more than osdSample because a shape that moves by a row or two
+// changes rows next to it that were nothing before: up to osdSample-1 rows
+// from the nearest row read inside the shape, and as many again beyond it.
+//
+// A plain shape that slides up or down by less than osdSample rows changes
+// nothing but the rows at its upper and lower edge, which may all lie
+// between the rows read: a strip of it would stay behind, or be missing, for
+// a picture or three. So the rows at such an edge, osdSample-1 to either
+// side of it, are read every time. Under a menu, which dims the whole
+// screen, there are no edges and a quarter of the plane is read; a HUD of
+// small text is mostly edges and saves less.
+const (
+	osdSample = 4
+	osdNear   = 6
+)
+
+// lookNow makes the next picture a look at the whole plane: something new
+// is expected anywhere on it, as when a key was pressed for the menu.
+func (s *osdScanner) lookNow() { s.since = s.look }
 
 // How many rows above and below a cell that had something are read too.
 const osdReach = 32
@@ -136,6 +206,16 @@ func osdCellHash(cell []byte, step int) uint64 {
 	return hash
 }
 
+// osdCellFull: no pixel of the cell is transparent, so its runs cover it.
+func osdCellFull(cell []byte, step int) bool {
+	for at := 3; at < len(cell); at += step * 4 {
+		if cell[at] == 0 {
+			return false
+		}
+	}
+	return true
+}
+
 // scan reads one picture. flags says how it is to be taken: 0 whole, osdDelta
 // as changes to the one before, osdSame (with no payload) unchanged.
 func (s *osdScanner) scan(dst, pixels []byte, w, h, pitch int) (payload []byte, flags byte, width, height int) {
@@ -146,6 +226,7 @@ func (s *osdScanner) scan(dst, pixels []byte, w, h, pitch int) (payload []byte, 
 		// Nothing is known of this plane yet: all of it is read, once.
 		s.cells, s.next = make([]uint64, height), make([]uint64, height)
 		s.sent = make([]uint64, height*columns)
+		s.dirty, s.edge = make([]uint64, height), make([]uint64, height)
 		s.since = 0
 		s.whole = true
 	}
@@ -168,7 +249,9 @@ func (s *osdScanner) scan(dst, pixels []byte, w, h, pitch int) (payload []byte, 
 		}
 	}
 	everything := ^uint64(0) >> uint(64-columns)
-	for y := 0; y < height; y++ {
+	// The cells of row y that may hold something: those that did, a cell to
+	// either side, and osdReach rows up and down.
+	near := func(y int) uint64 {
 		var wanted uint64
 		low, high := y-osdReach, y+osdReach
 		if low < 0 {
@@ -180,11 +263,11 @@ func (s *osdScanner) scan(dst, pixels []byte, w, h, pitch int) (payload []byte, 
 		for k := low; k <= high; k++ {
 			wanted |= s.cells[k]
 		}
-		wanted = (wanted | wanted<<1 | wanted>>1) & everything
-		if unknown || looking && y%4 == 0 {
-			wanted = everything
-		}
-		var found uint64
+		return (wanted | wanted<<1 | wanted>>1) & everything
+	}
+	// readRow reads the wanted cells of row y and adds to dst those that
+	// are not what the viewer has. found: the cells that hold something.
+	readRow := func(y int, wanted uint64) (found, changed uint64) {
 		for cell := 0; cell < columns; {
 			if wanted&(1<<uint(cell)) == 0 {
 				cell++
@@ -216,9 +299,12 @@ func (s *osdScanner) scan(dst, pixels []byte, w, h, pitch int) (payload []byte, 
 				if now == s.sent[y*columns+c] {
 					continue
 				}
+				changed |= 1 << uint(c)
 				s.sent[y*columns+c] = now
 				x := c * osdCell
-				if !whole {
+				// What the viewer has in the cell goes first, unless the
+				// runs that follow leave none of it.
+				if !whole && (now == 0 || !osdCellFull(part[begin:stop], s.step)) {
 					dst = append(dst, byte(y), byte(y>>8), byte(x), byte(x>>8), 0, 0)
 				}
 				if now != 0 {
@@ -228,7 +314,69 @@ func (s *osdScanner) scan(dst, pixels []byte, w, h, pitch int) (payload []byte, 
 			}
 			cell = end
 		}
-		s.next[y] = found
+		return found, changed
+	}
+	if unknown || whole {
+		// All of what may hold something: the picture has to be whole.
+		for y := 0; y < height; y++ {
+			wanted := near(y)
+			if unknown || looking && y%osdSample == 0 {
+				wanted = everything
+			}
+			s.next[y], _ = readRow(y, wanted)
+		}
+	} else {
+		phase := s.phase
+		s.phase = (s.phase + 1) % osdSample
+		for y := 0; y < height; y++ {
+			above := uint64(0)
+			if y > 0 {
+				above = s.cells[y-1]
+			}
+			differs := s.cells[y] ^ above
+			s.edge[y] = (differs | differs<<1 | differs>>1) & everything
+		}
+		for y := 0; y < height; y++ {
+			s.dirty[y] = 0
+			if (y+phase)%osdSample != 0 {
+				continue
+			}
+			wanted := near(y)
+			if looking {
+				wanted = everything
+			}
+			var changed uint64
+			s.next[y], changed = readRow(y, wanted)
+			s.dirty[y] = (changed | changed<<1 | changed>>1) & everything
+		}
+		for y := 0; y < height; y++ {
+			if (y+phase)%osdSample == 0 {
+				continue
+			}
+			var wanted uint64
+			low, high := y-osdNear, y+osdNear
+			if low < 0 {
+				low = 0
+			}
+			if high >= height {
+				high = height - 1
+			}
+			for k := low; k <= high; k++ {
+				wanted |= s.dirty[k]
+			}
+			// An edge between rows k-1 and k: the rows it may have moved
+			// across are k-(osdSample-1) to k+(osdSample-2).
+			for k := y - (osdSample - 2); k <= y+osdSample-1; k++ {
+				if k >= 0 && k < height {
+					wanted |= s.edge[k]
+				}
+			}
+			s.next[y] = s.cells[y]
+			if wanted != 0 {
+				found, _ := readRow(y, wanted)
+				s.next[y] = s.cells[y]&^wanted | found
+			}
+		}
 	}
 	s.cells, s.next = s.next, s.cells
 	switch {
@@ -275,6 +423,18 @@ func osdPicture(frame, previous []byte) (pixels []byte, width, height int, err e
 		}
 		y, x, n := int(le.Uint16(payload)), int(le.Uint16(payload[2:])), int(le.Uint16(payload[4:]))
 		payload = payload[6:]
+		if n&osdFill != 0 {
+			// So many pixels like the one that follows.
+			n &^= osdFill
+			if n == 0 || y >= height || x+n > width || len(payload) < 4 {
+				return nil, 0, 0, fmt.Errorf("OSD picture: a run of like pixels outside it")
+			}
+			for i := 0; i < n; i++ {
+				copy(pixels[(y*width+x+i)*4:], payload[:4])
+			}
+			payload = payload[4:]
+			continue
+		}
 		if y >= height || x+n > width || len(payload) < n*4 {
 			return nil, 0, 0, fmt.Errorf("OSD picture: a run outside it")
 		}

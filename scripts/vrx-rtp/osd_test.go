@@ -323,3 +323,152 @@ func TestProgramOf(t *testing.T) {
 		}
 	}
 }
+
+func TestScannerSamplesRowsAndStillSendsEveryChange(t *testing.T) {
+	plane := newPlane(1920, 1080)
+	// A menu: a faint dim over the whole screen, and a panel on it.
+	plane.fill(0, 0, 1920, 1080, 25)
+	plane.fill(600, 400, 700, 300, 220)
+	s := &osdScanner{step: 1, look: 10}
+	v := &osdViewer{t: t}
+	all := plane.height * plane.width * 4
+	v.take(s, plane)
+	s.since = 1 // not a look at the whole plane, though it would read no more
+	if flags := v.take(s, plane); flags != osdSame || s.read*100/all > 30 {
+		t.Fatalf("a still menu: flags %d, read %d%% of the plane", flags, s.read*100/all)
+	}
+	t.Logf("a still menu reads %d%% of the plane", s.read*100/all)
+	// A digit on it changes: all of it in the picture that finds it,
+	// whichever rows that picture reads.
+	for i := 0; i < 2*osdSample; i++ {
+		plane.fill(700+i*40, 500+i, 18, 26, byte(100+i))
+		if flags := v.take(s, plane); flags != osdDelta || !bytes.Equal(v.picture, plane.seen(1)) {
+			t.Fatalf("digit %d did not arrive whole in its picture (flags %d)", i, flags)
+		}
+		if s.read*100/all > 35 {
+			t.Fatalf("digit %d: read %d%% of the plane", i, s.read*100/all)
+		}
+	}
+	// A line one row high comes when its row is read: in osdSample pictures.
+	plane.fill(900, 610, 200, 1, 255)
+	arrived := -1
+	for i := 0; i < osdSample && arrived < 0; i++ {
+		v.take(s, plane)
+		if bytes.Equal(v.picture, plane.seen(1)) {
+			arrived = i
+		}
+	}
+	if arrived < 0 {
+		t.Fatalf("a line one row high did not arrive in %d pictures", osdSample)
+	}
+	// The menu closes: the dim is gone at once, on every row.
+	plane.fill(0, 0, 1920, 1080, 0)
+	plane.fill(0, 860, 480, 220, 200)
+	if v.take(s, plane); !bytes.Equal(v.picture, plane.seen(1)) {
+		t.Fatal("the menu's dim stayed behind in places")
+	}
+}
+
+func TestScannerFollowsAShapeSlidingByARowOrTwo(t *testing.T) {
+	for _, by := range []int{-3, -2, -1, 1, 2, 3} {
+		plane := newPlane(1920, 1080)
+		s := &osdScanner{step: 1, look: 1000}
+		v := &osdViewer{t: t}
+		y := 500
+		plane.fill(300, y, 480, 220, 200)
+		v.take(s, plane)
+		for i := 0; i < 3*osdSample; i++ {
+			y += by
+			plane.fill(0, 0, 1920, 1080, 0)
+			plane.fill(300, y, 480, 220, 200)
+			if v.take(s, plane); !bytes.Equal(v.picture, plane.seen(1)) {
+				t.Fatalf("sliding by %d rows: picture %d lost a strip or left one behind", by, i)
+			}
+		}
+	}
+}
+
+func TestLookNowFindsWhatIsNewAtOnce(t *testing.T) {
+	plane := newPlane(1920, 1080)
+	plane.fill(0, 860, 480, 220, 200)
+	s := &osdScanner{step: 1, look: 1000}
+	v := &osdViewer{t: t}
+	v.take(s, plane)
+	v.take(s, plane)
+	// A menu opens far from the HUD. Without a look it is not seen.
+	plane.fill(600, 200, 700, 300, 220)
+	if v.take(s, plane); bytes.Equal(v.picture, plane.seen(1)) {
+		t.Fatal("the test means to show something the scanner has no reason to read")
+	}
+	s.lookNow()
+	v.take(s, plane)
+	if v.take(s, plane); !bytes.Equal(v.picture, plane.seen(1)) {
+		t.Fatal("two pictures after a look, the new part is not whole")
+	}
+}
+
+func TestRunsOfLikePixelsAreSentAsOne(t *testing.T) {
+	// A cell of one colour: a header and one pixel.
+	dim := make([]byte, osdCell*4)
+	for i := 0; i < len(dim); i += 4 {
+		copy(dim[i:], []byte{5, 3, 1, 25})
+	}
+	var cells uint64
+	runs := appendRuns(nil, 7, 64, dim, 1, &cells)
+	want := []byte{7, 0, 64, 0, osdCell, osdFill >> 8, 5, 3, 1, 25}
+	if !bytes.Equal(runs, want) || cells != 1<<2 {
+		t.Fatalf("a cell of one colour: % x (cells %b), want % x", runs, cells, want)
+	}
+	// Text on it: like pixels, other pixels, like pixels - three runs, and
+	// the picture they make is the row.
+	text := append([]byte(nil), dim...)
+	for x := 10; x < 16; x++ {
+		copy(text[x*4:], []byte{byte(200 + x), 9, 9, 255})
+	}
+	runs = appendRuns(nil, 0, 0, text, 1, &cells)
+	if len(runs) != 10+6+6*4+10 {
+		t.Fatalf("text on one colour took %d bytes: % x", len(runs), runs)
+	}
+	frame := append(osdFrameHeader(nil, 0, osdCell, 1, 0, len(runs)), runs...)
+	if pixels, _, _, err := osdPicture(frame, nil); err != nil || !bytes.Equal(pixels, text) {
+		t.Fatalf("text on one colour came back changed (%v)", err)
+	}
+	// Fewer alike than are worth it stay pixels.
+	few := osdRow(0, 0, 9, 9, 9, 9, 9, 9, 9, 0)
+	if runs := appendRuns(nil, 0, 0, few, 1, &cells); len(runs) != 6+7*4 {
+		t.Fatalf("seven like pixels took %d bytes", len(runs))
+	}
+	// A run of like pixels that says nothing, or runs off the picture, is refused.
+	for _, bad := range [][]byte{
+		{0, 0, 0, 0, 0, osdFill >> 8, 1, 2, 3, 4},
+		{0, 0, 20, 0, 20, osdFill >> 8, 1, 2, 3, 4},
+		{0, 0, 0, 0, 8, osdFill >> 8, 1, 2},
+	} {
+		if _, _, _, err := osdPicture(append(osdFrameHeader(nil, 0, osdCell, 1, 0, len(bad)), bad...), nil); err == nil {
+			t.Fatalf("% x was taken for a picture", bad)
+		}
+	}
+}
+
+func TestAMenusDimIsASmallPicture(t *testing.T) {
+	plane := newPlane(1920, 1080)
+	plane.fill(0, 860, 480, 220, 200)
+	s := &osdScanner{step: 1, look: 10}
+	v := &osdViewer{t: t}
+	v.take(s, plane)
+	// The menu opens: one faint colour over everything.
+	for i := range plane.pixels {
+		if i%4 == 3 && plane.pixels[i] == 0 {
+			copy(plane.pixels[i-3:], []byte{5, 3, 1, 25})
+		}
+	}
+	s.lookNow()
+	v.take(s, plane)
+	if !bytes.Equal(v.picture, plane.seen(1)) {
+		t.Fatal("the dim did not arrive whole")
+	}
+	if v.bytes > 800_000 {
+		t.Fatalf("a dimmed screen is %d kB on the wire", v.bytes/1000)
+	}
+	t.Logf("a dimmed screen is %d kB on the wire", v.bytes/1000)
+}

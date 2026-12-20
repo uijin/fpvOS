@@ -108,13 +108,21 @@ func kestrelPID() (int, error) {
 
 // serveKeys does what the viewer asks for on conn (keys.go) until the
 // connection ends. keyboard is nil where none could be made: REC still works.
-func serveKeys(conn net.Conn, keyboard *virtualKeyboard) {
+// pressed is told of each press, without waiting for it to listen: the HUD
+// is about to change, anywhere on it.
+func serveKeys(conn net.Conn, keyboard *virtualKeyboard, pressed chan<- struct{}) {
 	var buffer [64]byte
 	said := false
 	for {
 		n, err := conn.Read(buffer[:])
 		for _, b := range buffer[:n] {
 			code, record, ok := osdKeyAction(b)
+			if ok {
+				select {
+				case pressed <- struct{}{}:
+				default:
+				}
+			}
 			switch {
 			case !ok:
 				continue
