@@ -70,7 +70,8 @@ measurements behind these choices are in the
 The stream is the camera's own, so it has no HUD. As an experiment, `--osd`
 also sends what kestrel-gnd draws on the receiver's OSD plane, for a viewer
 that lays it over the video: [UVC_Viewer](https://github.com/uijin/UVC_Viewer)
-with `--rtp`, which takes the place of QGroundControl on UDP 5600. Nothing on
+(its `fpvos-rtp` branch) with `--rtp`, which takes the place of QGroundControl
+on UDP 5600. Nothing on
 the receiver is changed. The notes describe how it reads the plane and what
 it costs.
 

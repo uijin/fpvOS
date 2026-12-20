@@ -370,7 +370,7 @@ Video from the Air Unit is back.
 
 轉送的是相機的原始串流，沒有 HUD：kestrel-gnd 把 HUD 畫在另一個帶透明度的顯示圖層上，由顯示晶片疊到解碼後的畫面。`--osd` 讓 VRX 把那個圖層上畫的東西另外送出來，由 Mac 上的播放器疊回影像上，所以影像維持低延遲的原始串流，HUD 和接在 VRX 上的螢幕看到的一模一樣（含 kestrel 畫的 Betaflight OSD 項目、主題和選單），VRX 的韌體不必改。
 
-播放器是 [UVC_Viewer](https://github.com/uijin/UVC_Viewer) 的 `--rtp` 模式（目前只在它本機的 `fpvos-rtp` 分支，尚未推送）：在 UDP 5600 收影像、TCP 5602 收 HUD，按 O 開關 HUD。QGroundControl 不能疊加外來的圖層，所以這個功能和它無關；兩者不能同時佔用 5600。
+播放器是 [UVC_Viewer](https://github.com/uijin/UVC_Viewer) 的 `--rtp` 模式（在它的 [`fpvos-rtp` 分支](https://github.com/uijin/UVC_Viewer/tree/fpvos-rtp)，尚未併入 `main`）：在 UDP 5600 收影像、TCP 5602 收 HUD，按 O 開關 HUD。QGroundControl 不能疊加外來的圖層，所以這個功能和它無關；兩者不能同時佔用 5600。
 
 ```bash
 open ~/hobby/VTX/UVC_Viewer/UVC_Viewer.app --args --rtp
