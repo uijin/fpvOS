@@ -276,3 +276,50 @@ func TestCellHashSeesContentNotColourUnderNothing(t *testing.T) {
 		t.Fatal("skipped pixels changed the hash")
 	}
 }
+
+func TestOSDKeyAction(t *testing.T) {
+	keys := map[byte]uint16{'u': keyUp, 'd': keyDown, 'l': keyLeft, 'r': keyRight, 'e': keyEnter, 'b': keyEsc}
+	for b := 0; b < 256; b++ {
+		code, record, ok := osdKeyAction(byte(b))
+		want, isKey := keys[byte(b)]
+		switch {
+		case isKey && (!ok || record || code != want):
+			t.Errorf("%q: code %d, record %v, ok %v; want key %d", b, code, record, ok, want)
+		case b == 'c' && (!ok || !record || code != 0):
+			t.Errorf("c: code %d, record %v, ok %v; want a recording", code, record, ok)
+		case !isKey && b != 'c' && ok:
+			t.Errorf("%q asks for something (code %d, record %v)", b, code, record)
+		}
+		// Every key asked for is one the keyboard has.
+		if ok && !record {
+			has := false
+			for _, k := range virtualKeys {
+				has = has || k == code
+			}
+			if !has {
+				t.Errorf("%q presses %d, which the keyboard has not", b, code)
+			}
+		}
+	}
+	// kestrel-gnd quits on Q and binds on volume up: never from a viewer.
+	for _, k := range virtualKeys {
+		if k == 16 || k == 115 {
+			t.Errorf("the keyboard has key %d", k)
+		}
+	}
+}
+
+func TestProgramOf(t *testing.T) {
+	for cmdline, want := range map[string]string{
+		"/usr/bin/kestrel-gnd\x00":             "kestrel-gnd",
+		"/usr/bin/kestrel-gnd\x00--no-osd\x00": "kestrel-gnd",
+		"kestrel-gnd\x00":                      "kestrel-gnd",
+		"sh\x00-c\x00pidof kestrel-gnd\x00":    "sh",
+		"/tmp/vrx-rtp.x/rtp\x00osd\x00":        "rtp",
+		"":                                     "", // a kernel thread
+	} {
+		if got := programOf([]byte(cmdline)); got != want {
+			t.Errorf("%q: %q, want %q", cmdline, got, want)
+		}
+	}
+}

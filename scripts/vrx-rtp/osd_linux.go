@@ -227,6 +227,12 @@ func osdCommand(args []string) int {
 	}
 	defer syscall.Close(fd)
 	_ = drmCall(fd, drmSetClientCap, unsafe.Pointer(&drmClientCap{drmUniversalPlane, 1}))
+	// The viewer's keys for the receiver's menu (keys.go). Made once, before
+	// any viewer: kestrel-gnd takes up to two seconds to find a new keyboard.
+	keyboard, err := newVirtualKeyboard()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "VRX OSD: no keys from the viewer (%v)\n", err)
+	}
 
 	var (
 		conn            net.Conn
@@ -260,6 +266,7 @@ func osdCommand(args []string) int {
 			}
 			fmt.Fprintf(os.Stderr, "VRX OSD: sending the HUD to %s, up to %d pictures a second\n", *dest, *fps)
 			saidWaiting, scanner.whole = false, true
+			go serveKeys(conn, keyboard)
 		}
 		if plane == 0 {
 			if plane, err = hudPlane(fd); err != nil {

@@ -74,6 +74,12 @@ with `--rtp`, which takes the place of QGroundControl on UDP 5600. Nothing on
 the receiver is changed. The notes describe how it reads the plane and what
 it costs.
 
+The receiver's menu is drawn on that plane too, and the viewer can work it:
+with K turned on there, W A S D, E (OK), Q (back) and R (record) stand in for
+the receiver's buttons. They come back along the HUD's connection to a
+virtual keyboard that `--osd` makes on the receiver for the session. BIND is
+left to the real button.
+
 By default the Mac cross-compiles `scripts/vrx-strip.go` for ARM64 Linux
 and transfers it over SSH to a private temporary directory on the VRX.
 It strips AR8030 metadata before FFmpeg parses the stream. This avoids

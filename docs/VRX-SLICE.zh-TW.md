@@ -377,7 +377,34 @@ open ~/hobby/VTX/UVC_Viewer/UVC_Viewer.app --args --rtp
 python3 scripts/vrx-hevc.py --recommended --osd
 ```
 
-做法在 `scripts/vrx-rtp/osd.go` 和 `osd_linux.go`：發送程式另開一個最低優先權的程序（`vrx-rtp osd`），向顯示系統（DRM）找出正在顯示 ARGB8888 畫面的那個圖層（VRX Pro 上是 1920×1080 的 `Smart0-win0`；解碼後的影像在另一個 NV12 圖層），每秒最多 10 次把它目前的緩衝區映射進來讀取，讀完就放開。讀到的內容切成 32 像素寬的格子，只送和上次不同的格子，而且只送其中不透明的區段，以 TCP 傳到 Mac。傳輸格式寫在 `osd.go` 開頭。
+#### 用鍵盤代替 VRX 的按鈕
+
+選單畫在 HUD 圖層上，所以開了 `--osd` 就能在 Mac 上看到選單；UVC_Viewer 也能把按鍵送回 VRX 來操作它。在 UVC_Viewer 按 **K** 開啟（預設關閉，免得飛行中誤觸打開選單），之後：
+
+| 鍵 | VRX 上的作用 |
+|---|---|
+| W / A / S / D | 上 / 左 / 下 / 右，按住會連續 |
+| E | 確認；在即時畫面時開選單 |
+| Q | 返回 |
+| R | 錄影開始 / 停止 |
+
+對頻（BIND）不在其中，仍然只能按實體按鈕。
+
+做法在 `scripts/vrx-rtp/keys.go` 和 `keys_linux.go`：kestrel-gnd 本來就會從 Linux 的輸入裝置讀鍵盤，並且每 2 秒找一次新的。`vrx-rtp osd` 啟動時用核心的 uinput 建一個虛擬鍵盤，UVC_Viewer 則在 HUD 那條 TCP 連線上反方向送回按鍵，一個位元組一個鍵。錄影不是 kestrel-gnd 的鍵盤按鍵，所以 R 改為對 kestrel-gnd 送 `SIGUSR1`，上游文件記載的遠端錄影方式。kestrel-gnd 本身沒有改動，session 結束後虛擬鍵盤就消失。
+
+12 月 20 日在 VRX 上實測（1080p60、Air Unit 已連線）：
+
+- 虛擬鍵盤建立後 kestrel-gnd 找到它（`Found keyboard/navigation device: /dev/input/event2`）。
+- 從 UVC_Viewer 操作選單，一次 session 中 182 個按鍵都被接受，選單的變更出現在 kestrel-gnd 的日誌（例如 `menu: HUD > Dynamic HUD: OFF (enter)`）。選單在 Mac 上顯示清楚。
+- R 開始和停止了一段約 13 秒的錄影（`SIGUSR1: rec -> RECORDING`，690 幀，48 MB）。錄影期間影像轉送沒有受影響：`VRX output` 沒有超過 30 ms 的間隔，沒有缺幀；HUD 每張的讀取時間由約 110 ms 升到約 120 ms。
+
+kestrel-gnd 的行程名稱（`/proc/N/comm`）在 VRX Pro 上是 `AR8030_RX`，是它一個執行緒的名字，所以要找它得看它執行的程式（`/proc/N/cmdline`）。第一版用行程名稱找，R 因此沒有作用。
+
+選單出現時，HUD 最多晚 1 秒才跟上（整個圖層每秒只完整看一次），開關選單的瞬間 HUD 資料量會到每秒數 MB，影像在那時出現過 66 和 85 ms 的間隔。選單只在飛行前使用，沒有處理。
+
+這天 HUD 傳送端每張都讀取了整個圖層（`reading 100% of the plane`，每張約 110 ms），12 月 18 日是 23%、25 ms。沒按任何鍵、Air Unit 沒開時也是 100%，所以和按鍵無關；原因尚未查明。
+
+HUD 的做法在 `scripts/vrx-rtp/osd.go` 和 `osd_linux.go`：發送程式另開一個最低優先權的程序（`vrx-rtp osd`），向顯示系統（DRM）找出正在顯示 ARGB8888 畫面的那個圖層（VRX Pro 上是 1920×1080 的 `Smart0-win0`；解碼後的影像在另一個 NV12 圖層），每秒最多 10 次把它目前的緩衝區映射進來讀取，讀完就放開。讀到的內容切成 32 像素寬的格子，只送和上次不同的格子，而且只送其中不透明的區段，以 TCP 傳到 Mac。傳輸格式寫在 `osd.go` 開頭。
 
 12 月 18 日實測（720p60、原廠 Ascent Lite+、未解鎖，機體在室內移動）：
 
