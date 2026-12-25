@@ -60,7 +60,9 @@ for about 20 ms less delay and more stutter at range.
 These senders read the frame rate from the stream, so they need no `--fps`
 and follow a change of camera mode. A session also survives a battery change:
 when the Air Unit goes off the sender waits, says so, and carries on from the
-next keyframe when video returns. The terminal reports actual wait and RTP
+next keyframe when video returns. With `--osd` it waits at the start as well,
+for an Air Unit that is not on yet: the HUD and the menu work meanwhile.
+Without it a start with no video ends after 20 to 40 seconds. The terminal reports actual wait and RTP
 marker intervals every five seconds. Scheduling delays can exceed the limit.
 With a 720p60 camera the delay from camera to screen measured about 119 ms
 this way and 86 ms with `--native`. The messages, the statistics and the

@@ -376,9 +376,10 @@ class FakeKestrel(threading.Thread):
     for, and the link's reconnect has closed the dump by the time it is back.
     """
 
-    def __init__(self, folder, reconnect_after=None, pause=None):
+    def __init__(self, folder, reconnect_after=None, pause=None, late=0):
         super().__init__(daemon=True)
         self.folder, self.reconnect_after, self.pause = Path(folder), reconnect_after, pause
+        self.late = late  # seconds before the Air Unit is on at all
         self.stop, self.created, self.reopened = threading.Event(), 0, 0
         self.paused = 0
 
@@ -386,6 +387,7 @@ class FakeKestrel(threading.Thread):
         number = written = 0
         dump = dumping = None
         checked = until = first = 0
+        self.stop.wait(self.late)
         while not self.stop.is_set():
             now = time.monotonic()
             if self.pause and first and not self.paused and now - first >= self.pause[0]:
@@ -432,8 +434,14 @@ class FakeKestrel(threading.Thread):
 class CaptureScript(unittest.TestCase):
     """vrx-hevc.sh against a stand-in for kestrel-gnd: every byte once, in order."""
 
-    def capture(self, follow, reconnect_after=None, seconds=5, pause=None, prepare=None, refused=False):
-        """Run the script for some seconds, or (refused) until it gives up at the start."""
+    def capture(self, follow, reconnect_after=None, seconds=5, pause=None, prepare=None, refused=False,
+                late=0, patience=None, wait_start=False):
+        """Run the script for some seconds, or (refused) until it gives up at the start.
+
+        late: the Air Unit comes on that long after the capture starts.
+        patience: rounds the script waits at the start before it says so, in
+        place of its 2000 (some 20 s on the receiver), and twice that before
+        it gives up. wait_start: as vrx-rtp sets it for -osd-port."""
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             box, shims = tmp / "tmp", tmp / "bin"
@@ -464,12 +472,20 @@ class CaptureScript(unittest.TestCase):
             script = script.replace("cd /tmp\n", f"cd {shlex.quote(str(box))}\n")
             self.assertEqual(script.count("/proc/uptime"), 4)
             script = script.replace("/proc/uptime", shlex.quote(str(uptime)))
+            if patience:
+                for old, new in [("limit=2000\n", f"limit={patience}\n"), ('-eq 2000 ]', f'-eq {patience} ]'),
+                                 ("limit=4000\n", f"limit={2 * patience}\n")]:
+                    self.assertEqual(script.count(old), 1, old)
+                    script = script.replace(old, new)
             env = dict(os.environ, PATH=f"{shims}{os.pathsep}{os.environ['PATH']}")
             env.pop("VRX_FOLLOW", None)
+            env.pop("VRX_WAIT_START", None)
+            if wait_start:
+                env["VRX_WAIT_START"] = "1"
             if follow:
                 env["VRX_FOLLOW"] = str(tmp / "rtp")
                 vrx["build_sender"](tmp / "rtp", True, host=True)
-            kestrel = FakeKestrel(box, reconnect_after, pause)
+            kestrel = FakeKestrel(box, reconnect_after, pause, late)
             kestrel.start()
             reader = subprocess.Popen(["sh", "-c", script], env=env, stdout=subprocess.PIPE,
                                       stderr=subprocess.PIPE, start_new_session=True)
@@ -561,6 +577,23 @@ class CaptureScript(unittest.TestCase):
                 self.assertEqual(output, b"")
                 self.assertIn(said, self.errors)
                 self.assertEqual(self.left, {"vrx-hevc.lock/request": b"6\n", **({"vrx-hevc.lock/pid": pid.encode()} if pid else {})})
+
+    # The Air Unit is not on when the capture starts. Without a HUD to show
+    # the capture gives up, as it did; with one (VRX_WAIT_START) it says so
+    # once and waits, and the video is all there when it comes.
+    def test_no_air_unit_at_the_start_ends_the_capture(self):
+        output, kestrel = self.capture(False, refused=True, late=60, patience=40)
+        self.assertEqual(output, b"")
+        self.assertIn("Capture request still pending", self.errors)
+        self.assertIn("No video: kestrel-gnd did not consume /tmp/vdump.req.", self.errors)
+
+    def test_with_a_hud_the_start_waits_for_the_air_unit(self):
+        output, kestrel = self.capture(False, seconds=14, late=6, patience=40, wait_start=True)
+        self.check(output, kestrel, 14 - 6)
+        said = [line for line in self.errors.splitlines() if "Air Unit" in line]
+        self.assertEqual(said, ["Waiting for video from the Air Unit...",
+                                "No video from the Air Unit yet. The HUD and the menu work meanwhile. "
+                                "Waiting for it. Ctrl+C ends the session."], self.errors)
 
     @unittest.skipUnless(shutil.which("go"), "requires Go")
     def test_follow_across_a_battery_change(self):

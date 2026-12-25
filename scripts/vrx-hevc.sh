@@ -87,6 +87,7 @@ video_back() {
 }
 echo 'Waiting for video from the Air Unit...' >&2
 first=yes
+waiting=no
 while :; do
     # Each dump stops at 64 MiB or the requested duration, whichever comes first.
     free_kb=$(df -k /tmp | awk 'END {print $4}')
@@ -121,7 +122,16 @@ while :; do
             echo 'Capture request still pending. Waiting for the receiver to resume video...' >&2
             limit=4000
         elif [ "$tries" -ge "$limit" ]; then
-            no_video
+            # With the HUD going to a viewer (VRX_WAIT_START, set by vrx-rtp
+            # for -osd-port) there is something to show without an air unit:
+            # the idle screen and the menu, which the viewer's keys work. So
+            # the start waits for video as a battery change does, for as long
+            # as kestrel-gnd runs.
+            [ -n "${VRX_WAIT_START:-}" ] || no_video
+            pidof kestrel-gnd >/dev/null || no_video
+            [ "$waiting" = yes ] || echo 'No video from the Air Unit yet. The HUD and the menu work meanwhile. Waiting for it. Ctrl+C ends the session.' >&2
+            waiting=yes
+            limit=$((tries + 500))
         fi
         usleep 5000
     done

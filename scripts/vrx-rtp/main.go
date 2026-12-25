@@ -378,6 +378,9 @@ func run() error {
 		return fmt.Errorf("unknown mode %q", *mode)
 	}
 	if *osdPort != 0 {
+		// The capture script then waits at the start for an air unit that is
+		// not on yet, instead of ending: the HUD has the menu to show.
+		os.Setenv("VRX_WAIT_START", "1")
 		host, _, err := net.SplitHostPort(*dest)
 		if err != nil || *script == "" || *osdPort < 1024 || *osdPort > 65535 || *osdFPS < 1 || *osdFPS > 30 {
 			return fmt.Errorf("-osd-port (1024-65535) requires -capture and -dest; -osd-fps is 1-30")
