@@ -669,6 +669,8 @@ VRX 換上另一張裝了 fpvOS 2026.12.beta1 的 SD 卡（kestrel-gnd `d2bae93`
 
 那一趟上電時用的是有電壓的 profile，讀到 4.25 V，之後切到沒有電壓的 profile。切回有電壓的 profile 後，VRX 的錄影裡電壓在 70 秒內由 4.07 V 降到 3.69 V。**飛行用的 OSD profile 要留著電壓項目。**
 
+已向上游建議把沿用的舊值畫得看得出來是舊的：[kestrel-gnd #62](https://github.com/gehee/kestrel-gnd/issues/62)。
+
 #### 把 VRX 的錄影複製到 Mac
 
 新版 macOS 的 `scp` 預設走 SFTP，VRX 上沒有 `sftp-server`，要加 `-O` 改用舊的協定：
