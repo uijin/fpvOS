@@ -57,6 +57,10 @@ A sender or `--buffer-ms` (0–100) named beside it replaces that part:
 `--recommended --native` for the lowest latency, `--recommended --buffer-ms 35`
 for about 20 ms less delay and more stutter at range.
 
+Flown with fpvOS 2026.11.beta1 (kestrel-gnd 73df162) and, from 2026-12-27,
+fpvOS 2026.12.beta1 (kestrel-gnd d2bae93). Nothing is installed on the VRX,
+so a new firmware needs only SSH key access from the Mac.
+
 These senders read the frame rate from the stream, so they need no `--fps`
 and follow a change of camera mode. A session also survives a battery change:
 when the Air Unit goes off the sender waits, says so, and carries on from the
